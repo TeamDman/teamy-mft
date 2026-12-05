@@ -1,3 +1,4 @@
+use crate::cli::RecoveryCommand;
 use crate::machine::MachineConfig;
 use crate::tray::current_tray_icon;
 use crate::tray::set_tray_icon;
@@ -176,9 +177,13 @@ impl TrayWindowState {
         let config = match MachineConfig::load_if_present() {
             Ok(Some(config)) => config,
             Ok(None) => {
+                let recovery = RecoveryCommand::Install.render().map_or_else(
+                    |error| format!("Could not render the installation command: {error}"),
+                    |command| format!("Run `{command}` first."),
+                );
                 let _ = writeln!(
                     std::io::stdout(),
-                    "teamy-mft daemon is not installed yet. Run `teamy-mft install` first."
+                    "teamy-mft daemon is not installed yet. {recovery}"
                 );
                 let _ = std::io::stdout().flush();
                 return;

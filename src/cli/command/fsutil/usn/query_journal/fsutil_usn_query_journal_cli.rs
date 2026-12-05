@@ -1,3 +1,4 @@
+use crate::cli::RecoveryCommand;
 use crate::machine::MachineConfig;
 use crate::windows_utils::elevation::ensure_elevated;
 use crate::windows_utils::storage::DriveLetterPattern;
@@ -75,7 +76,7 @@ impl FsutilUsnQueryJournalArgs {
                 if !filter.matches(&status) {
                     continue;
                 }
-                print_usn_journal_status(&status);
+                print_usn_journal_status(&status)?;
             }
         } else {
             ensure_elevated(console_pid)?;
@@ -84,14 +85,14 @@ impl FsutilUsnQueryJournalArgs {
                 if !filter.matches(&status) {
                     continue;
                 }
-                print_usn_journal_status(&status);
+                print_usn_journal_status(&status)?;
             }
         }
         Ok(())
     }
 }
 
-fn print_usn_journal_status(status: &crate::machine::ipc::UsnJournalStatus) {
+fn print_usn_journal_status(status: &crate::machine::ipc::UsnJournalStatus) -> eyre::Result<()> {
     println!("==============================");
     println!("usn-drive-letter={}", status.drive_letter);
     println!("usn-journal-active={}", status.active);
@@ -128,8 +129,9 @@ fn print_usn_journal_status(status: &crate::machine::ipc::UsnJournalStatus) {
     if let Some(reason) = &status.inactive_reason {
         println!("usn-inactive-reason={reason}");
         println!(
-            "usn-enable-command=teamy-mft fsutil usn create-journal {}",
-            status.drive_letter
+            "usn-enable-command={}",
+            RecoveryCommand::CreateUsnJournal(status.drive_letter).render()?
         );
     }
+    Ok(())
 }

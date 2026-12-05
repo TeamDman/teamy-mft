@@ -1,7 +1,7 @@
 use crate::machine::DriveArtifactInfo;
 use crate::machine::MachineConfig;
+use crate::machine::ObservedUsnEvent;
 use crate::machine::live_drive_state::LiveDriveState;
-use crate::machine::live_drive_state::ObservedUsnEvent;
 use crate::query::QueryScope;
 use crate::query::resolve_query_scopes;
 use crate::windows_utils::elevation::ensure_elevated;
@@ -51,8 +51,7 @@ impl ServiceWatchUsnArgs {
 
         for drive_letter in drive_letters {
             let paths = DriveArtifactInfo::new(&config.sync_dir, drive_letter);
-            let state =
-                LiveDriveState::load_for_observation_with_cancel(&config.sync_dir, paths, cancel)?;
+            let state = LiveDriveState::load(&config.sync_dir, paths, cancel)?;
             println!("usn-watch-drive-ready={drive_letter}");
             println!(
                 "usn-watch-drive-start-usn-{}={}",

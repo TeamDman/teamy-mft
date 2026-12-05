@@ -1,3 +1,4 @@
+use crate::cli::RecoveryCommand;
 use crate::machine::MachineConfig;
 use crate::machine::security::service_sddl;
 use crate::windows_utils::string::EasyPCWSTR;
@@ -105,8 +106,9 @@ pub fn install_windows_service(current_exe: &Path, config: &MachineConfig) -> ey
         WindowsServiceState::Missing
     ) {
         eyre::bail!(
-            "Service {} is already installed. Run `teamy-mft uninstall` first.",
-            config.service_name
+            "Service {} is already installed. Run `{}` first.",
+            config.service_name,
+            RecoveryCommand::Uninstall.render()?
         );
     }
 

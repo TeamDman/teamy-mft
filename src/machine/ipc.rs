@@ -21,6 +21,7 @@ use crate::query::QueryResultRow;
 pub use crate::sync::SyncPlan;
 use std::cmp::Ordering;
 use std::time::Duration;
+use teamy_cancellation::CancellationScope;
 use tracing::Instrument;
 
 const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -95,10 +96,42 @@ pub fn sync(
     config: &MachineConfig,
     request: SyncPlan,
     logs: vox::Tx<DaemonLogWireEvent>,
+    cancel: &CancellationScope,
 ) -> eyre::Result<()> {
-    with_client(config, "sync", move |client| async move {
-        client.sync(request, logs).await
+    cancel.bail_if_cancelled()?;
+    with_client(config, "sync", move |client| {
+        sync_with_client(client, request, logs, cancel)
     })
+}
+
+pub(super) async fn sync_with_client(
+    client: MachineDaemonRpcClient,
+    request: SyncPlan,
+    logs: vox::Tx<DaemonLogWireEvent>,
+    cancel: &CancellationScope,
+) -> Result<(), vox::VoxError<MachineError>> {
+    cancel
+        .bail_if_cancelled()
+        .map_err(|error| vox::VoxError::User(Box::new(error.into())))?;
+    let (cancel_tx, cancel_rx) = vox::channel::<u8>();
+    let sync = client.sync(request, logs, cancel_rx);
+    tokio::pin!(sync);
+    tokio::select! {
+        biased;
+        response = &mut sync => response,
+        _ = cancel.cancelled() => {
+            tokio::select! {
+                response = &mut sync => return response,
+                sent = cancel_tx.send(1) => {
+                    if let Err(error) = sent {
+                        tracing::debug!(%error, "Daemon sync cancel channel failed");
+                    }
+                }
+            }
+            drop(cancel_tx);
+            sync.await
+        }
+    }
 }
 
 /// # Errors

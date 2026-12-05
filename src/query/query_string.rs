@@ -211,8 +211,8 @@ mod tests {
     use super::QueryString;
     use crate::domain::DriveLetter;
     use crate::query::MatchingRowIndices;
-    use crate::search_index::format::SearchIndexHeader;
-    use crate::search_index::format::SearchIndexPathRow;
+    use crate::search_index::SearchIndexHeader;
+    use crate::search_index::SearchIndexPathRow;
     use crate::search_index::search_index_bytes::SearchIndexBytes;
     use crate::search_index::search_index_bytes::SearchIndexBytesMut;
     use uom::si::information::byte;

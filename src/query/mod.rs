@@ -39,5 +39,5 @@ pub use query_session::QuerySession;
 pub use query_session::QuerySessionBackend;
 pub use query_string::QueryString;
 pub(crate) use search_index_query::visit_drive_search_index_rows;
-pub(crate) use search_index_query::visit_parsed_search_index_rows;
+pub(crate) use search_index_query::visit_merged_parsed_search_index_rows;
 pub use std::ops::ControlFlow;

@@ -912,8 +912,8 @@ mod tests {
     use crate::query::QueryNeedle;
     use crate::query::QueryPlan;
     use crate::query::QueryRule;
-    use crate::search_index::format::SearchIndexHeader;
-    use crate::search_index::format::SearchIndexPathRow;
+    use crate::search_index::SearchIndexHeader;
+    use crate::search_index::SearchIndexPathRow;
     use crate::search_index::search_index_bytes::SearchIndexBytesMut;
     use uom::si::information::byte;
     use uom::si::usize::Information;

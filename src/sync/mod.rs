@@ -1,4 +1,5 @@
 mod if_exists_output_behaviour;
+mod published_overlay_update;
 mod sync_decision;
 mod sync_index;
 mod sync_mft;

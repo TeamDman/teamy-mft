@@ -1,3 +1,4 @@
+use crate::cli::RecoveryCommand;
 use crate::machine::config::DEFAULT_IDLE_TIMEOUT_SECS;
 use crate::machine::config::DEFAULT_PIPE_NAME;
 use crate::machine::config::DEFAULT_SERVICE_NAME;
@@ -6,7 +7,6 @@ use crate::machine::config::default_ignored_rules_path_patterns;
 use crate::machine::config::default_sync_dir;
 use crate::machine::config::is_access_denied_error;
 use crate::machine::config::machine_config_path;
-use eyre::ContextCompat;
 use facet::Facet;
 use std::fs;
 use std::io;
@@ -56,8 +56,13 @@ impl MachineConfig {
     #[instrument(level = "debug")]
     #[track_caller]
     pub fn load() -> eyre::Result<Self> {
-        Self::load_if_present()?
-            .wrap_err("Teamy-MFT is not installed. Run `teamy-mft install --help`.")
+        let Some(config) = Self::load_if_present()? else {
+            eyre::bail!(
+                "Teamy-MFT is not installed. Run `{}`.",
+                RecoveryCommand::InstallHelp.render()?
+            );
+        };
+        Ok(config)
     }
 
     /// # Errors

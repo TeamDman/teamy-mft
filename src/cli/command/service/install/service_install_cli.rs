@@ -1,3 +1,4 @@
+use crate::cli::RecoveryCommand;
 use crate::machine::MachineConfig;
 use crate::machine::config::DEFAULT_SERVICE_NAME;
 use crate::machine::config::machine_config_path;
@@ -11,6 +12,7 @@ use crate::machine::service::install_windows_service;
 use crate::machine::service::query_service_state;
 use crate::machine::service::uninstall_windows_service;
 use crate::windows_utils::elevation::ensure_elevated;
+use crate::windows_utils::storage::DriveLetterPattern;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
@@ -76,8 +78,9 @@ pub fn install_machine_daemon_service(
         }
         _ => {
             eyre::bail!(
-                "Service {} is already installed. Re-run with --force or run `teamy-mft service uninstall` first.",
-                DEFAULT_SERVICE_NAME
+                "Service {} is already installed. Re-run with --force or run `{}` first.",
+                DEFAULT_SERVICE_NAME,
+                RecoveryCommand::Uninstall.render()?
             );
         }
     }
@@ -90,7 +93,10 @@ pub fn install_machine_daemon_service(
         "Installed machine daemon cache at {}",
         config.sync_dir.display()
     );
-    println!("Run `teamy-mft sync` to publish initial machine-managed snapshots.");
+    println!(
+        "Run `{}` to publish initial machine-managed snapshots.",
+        RecoveryCommand::RebuildSearchIndex(DriveLetterPattern::default()).render()?
+    );
     Ok(())
 }
 

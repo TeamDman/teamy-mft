@@ -5,11 +5,17 @@ use crate::machine::DriveArtifactInfo;
 use crate::machine::DriveArtifactInfoCollection;
 use crate::machine::config::PublishedCheckpoint;
 use crate::machine::config::current_unix_ms;
+use crate::machine::config::load_checkpoint;
 use crate::machine::config::save_checkpoint;
-use crate::machine::usn::JournalCursor;
 use crate::machine::usn::VolumeUsnJournalHandle;
+use crate::search_index::IndexState;
+use crate::search_index::IndexStateIdentity;
+use crate::search_index::IndexedDriveDelta;
+use crate::search_index::IndexedJournalCursor;
+use crate::search_index::MappedSearchIndex;
+use crate::search_index::SearchIndexHeader;
 use crate::search_index::format::SEARCH_INDEX_VERSION;
-use crate::search_index::format::SearchIndexHeader;
+use crate::search_index::search_index_bytes::SearchIndexBytes;
 use crate::search_index::search_index_bytes::SearchIndexBytesMut;
 use crate::sync::IfExistsOutputBehaviour;
 use crate::sync::SyncDecision;
@@ -47,6 +53,7 @@ impl SyncRequest {
     /// Returns an error if elevation, cache access, preflight, acquisition,
     /// indexing or sidecar publication fails.
     pub async fn execute(self, cancel: &CancellationScope) -> eyre::Result<SyncResult> {
+        cancel.bail_if_cancelled()?;
         ensure_elevated(self.console_pid)?;
         std::fs::create_dir_all(&self.sync_dir)?;
         let _directory_guard = DirectoryExclusivityGuard::acquire(&self.sync_dir)?;
@@ -55,11 +62,41 @@ impl SyncRequest {
         let mut snapshot_cursors = FxHashMap::default();
         let mut skipped_drives = Vec::new();
         // Capture cursors before acquisition so live refresh can replay changes made during it.
-        for (&drive, (_info, decision)) in &drives {
-            if *decision != SyncDecision::MftAndIndex {
+        for (&drive, (info, decision)) in &drives {
+            cancel.bail_if_cancelled()?;
+            if *decision == SyncDecision::Skip {
+                skipped_drives.push((drive, String::from("Existing base index retained")));
                 continue;
             }
-            match VolumeUsnJournalHandle::open(drive).and_then(|journal| journal.query_cursor()) {
+            let journal = if *decision == SyncDecision::Index {
+                load_checkpoint(&info.checkpoint_path)?
+                    .and_then(|checkpoint| {
+                        if checkpoint.drive_letter != drive {
+                            return None;
+                        }
+                        Some(IndexedJournalCursor {
+                            volume_serial_number: checkpoint.volume_serial_number?,
+                            journal_id: checkpoint.journal_id?,
+                            next_usn: checkpoint.snapshot_usn?,
+                        })
+                    })
+                    .ok_or_else(|| {
+                        eyre::eyre!(
+                            "Cached snapshot has no complete journal identity and starting cursor"
+                        )
+                    })
+            } else {
+                VolumeUsnJournalHandle::open(drive).and_then(|journal| {
+                    let volume_serial_number = journal.volume_serial_number()?;
+                    let cursor = journal.query_cursor()?;
+                    Ok(IndexedJournalCursor {
+                        volume_serial_number,
+                        journal_id: cursor.journal_id,
+                        next_usn: cursor.next_usn,
+                    })
+                })
+            };
+            match journal {
                 Ok(cursor) => {
                     live_drives.push(drive);
                     snapshot_cursors.insert(drive, cursor);
@@ -75,13 +112,9 @@ impl SyncRequest {
                 }
             }
         }
-        for (&drive, (_, decision)) in &drives {
-            if *decision == SyncDecision::Skip {
-                skipped_drives.push((drive, String::from("Existing base index retained")));
-            }
-        }
-        self.execute_drives(&drives, cancel).await?;
-        Self::publish_sidecars(&drives, &snapshot_cursors)?;
+        self.execute_drives(&drives, &snapshot_cursors, cancel)
+            .await?;
+        Self::publish_sidecars(&drives)?;
 
         Ok(SyncResult {
             synced_drives: drives
@@ -97,22 +130,35 @@ impl SyncRequest {
 
     fn publish_sidecars(
         drives: &BTreeMap<DriveLetter, (DriveArtifactInfo, SyncDecision)>,
-        snapshot_cursors: &FxHashMap<DriveLetter, JournalCursor>,
     ) -> eyre::Result<()> {
         for (info, decision) in drives.values() {
-            if *decision != SyncDecision::MftAndIndex {
+            if *decision == SyncDecision::Skip {
                 continue;
             }
+            let base = MappedSearchIndex::open(&info.base_index_path)?;
+            let bytes = SearchIndexBytes::new(base.bytes());
+            let Some(IndexStateIdentity::Base(generation)) = bytes.state_identity()? else {
+                eyre::bail!(
+                    "Cannot publish sidecars without persisted base state for drive {}",
+                    info.drive_letter
+                );
+            };
+            let cursor = bytes.journal_cursor()?;
+            drop(base);
             SearchIndexBytesMut::from_rows(
                 SearchIndexHeader::new(info.drive_letter, Information::new::<byte>(0), 0),
                 &[],
             )?
+            .with_state(IndexState::Overlay(IndexedDriveDelta {
+                base_generation: generation,
+                journal: cursor,
+                records: FxHashMap::default(),
+            }))
             .write_to_path(&info.overlay_index_path)?;
-            let cursor = snapshot_cursors.get(&info.drive_letter).copied();
             let checkpoint = if let Some(cursor) = cursor {
                 PublishedCheckpoint {
                     drive_letter: info.drive_letter,
-                    volume_serial_number: None,
+                    volume_serial_number: Some(cursor.volume_serial_number),
                     journal_id: Some(cursor.journal_id),
                     snapshot_usn: Some(cursor.next_usn),
                     last_usn: Some(cursor.next_usn),
@@ -179,6 +225,7 @@ impl SyncRequest {
     async fn execute_drives(
         &self,
         drives: &BTreeMap<DriveLetter, (DriveArtifactInfo, SyncDecision)>,
+        snapshot_cursors: &FxHashMap<DriveLetter, IndexedJournalCursor>,
         cancel: &CancellationScope,
     ) -> eyre::Result<()> {
         let mft_already_exists = drives
@@ -211,13 +258,14 @@ impl SyncRequest {
         )?;
         let ready = futures::stream::select(snapshots, futures::stream::iter(mft_already_exists));
         let cancel = cancel.clone();
+        let snapshot_cursors = snapshot_cursors.clone();
         Self::build_ready_indexes(ready, pool, move |info| {
-            eyre::ensure!(
-                !cancel.is_cancelled(),
-                "Cancelled before indexing drive {}",
-                info.drive_letter
-            );
-            SyncIndex::build(&info, &cancel)
+            cancel.bail_if_cancelled()?;
+            SyncIndex::build(
+                &info,
+                snapshot_cursors.get(&info.drive_letter).copied(),
+                &cancel,
+            )
         })
         .await
     }

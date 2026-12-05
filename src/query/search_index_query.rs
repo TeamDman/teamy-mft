@@ -6,11 +6,13 @@ use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
 use crate::query::matching_row_indices_for_rule;
 use crate::query::query_scope::QueryScope;
-use crate::search_index::load::MappedSearchIndex;
+use crate::search_index::MappedSearchIndex;
+use crate::search_index::search_index_bytes::ParsedSearchIndex;
 use crate::search_index::search_index_bytes::SearchIndexBytes;
 use eyre::Context;
 use std::ops::ControlFlow;
 use std::path::Path;
+use teamy_cancellation::CancellationScope;
 use tracing::info_span;
 
 fn should_include_indexed_row(
@@ -26,7 +28,7 @@ fn should_include_indexed_row(
 }
 
 fn matching_row_indices_for_scope_component(
-    parsed_index: &crate::search_index::search_index_bytes::ParsedSearchIndex<'_>,
+    parsed_index: &ParsedSearchIndex<'_>,
     normalized_component: &str,
 ) -> eyre::Result<MatchingRowIndices> {
     let mut row_indices = Vec::new();
@@ -49,7 +51,7 @@ fn matching_row_indices_for_scope_component(
 }
 
 fn matching_row_indices_for_scope(
-    parsed_index: &crate::search_index::search_index_bytes::ParsedSearchIndex<'_>,
+    parsed_index: &ParsedSearchIndex<'_>,
     scope: &QueryScope,
 ) -> eyre::Result<MatchingRowIndices> {
     let scope_components = scope.normalized_components();
@@ -105,7 +107,7 @@ fn matching_row_indices_for_scope(
 }
 
 fn matching_row_indices_for_scopes(
-    parsed_index: &crate::search_index::search_index_bytes::ParsedSearchIndex<'_>,
+    parsed_index: &ParsedSearchIndex<'_>,
     scopes: &[QueryScope],
 ) -> eyre::Result<MatchingRowIndices> {
     let mut matches: Option<MatchingRowIndices> = None;
@@ -122,7 +124,7 @@ fn matching_row_indices_for_scopes(
 }
 
 fn visit_matching_row_indices(
-    parsed_index: &crate::search_index::search_index_bytes::ParsedSearchIndex<'_>,
+    parsed_index: &ParsedSearchIndex<'_>,
     query_plan: &QueryPlan,
     scopes: &[QueryScope],
     mut visit: impl FnMut(u32) -> eyre::Result<ControlFlow<(), ()>>,
@@ -173,8 +175,8 @@ fn visit_matching_row_indices(
     }
 }
 
-pub(crate) fn visit_parsed_search_index_rows(
-    parsed_index: &crate::search_index::search_index_bytes::ParsedSearchIndex<'_>,
+fn visit_parsed_search_index_rows(
+    parsed_index: &ParsedSearchIndex<'_>,
     query_plan: &QueryPlan,
     scopes: &[QueryScope],
     include_deleted: bool,
@@ -221,145 +223,27 @@ pub(crate) fn visit_parsed_search_index_rows(
     Ok((loaded_rows, ControlFlow::Continue(())))
 }
 
-pub(crate) fn visit_matching_parsed_row_indices(
-    parsed_index: &crate::search_index::search_index_bytes::ParsedSearchIndex<'_>,
-    query_plan: &QueryPlan,
-    scopes: &[QueryScope],
-    include_deleted: bool,
-    only_deleted: bool,
-    mut visit: impl FnMut(u32) -> eyre::Result<ControlFlow<(), ()>>,
-) -> eyre::Result<(usize, ControlFlow<(), ()>)> {
-    let loaded_rows = parsed_index.row_count();
-    let control_flow = {
-        let _span = info_span!("visit_matching_row_indices_only").entered();
-        visit_matching_row_indices(parsed_index, query_plan, scopes, |row_index| {
-            let has_deleted_entries = {
-                #[cfg(feature = "extended_observability_per_record")]
-                let _span = tracing::debug_span!("read_matched_row_index_filter_state").entered();
-                parsed_index
-                    .row_view(row_index as usize)?
-                    .has_deleted_entries
-            };
-
-            let should_include = {
-                #[cfg(feature = "extended_observability_per_record")]
-                let _span = tracing::debug_span!("evaluate_matched_row_index_filter").entered();
-                should_include_indexed_row(include_deleted, only_deleted, has_deleted_entries)
-            };
-
-            if !should_include {
-                return Ok(ControlFlow::Continue(()));
-            }
-
-            {
-                #[cfg(feature = "extended_observability_per_record")]
-                let _span = tracing::debug_span!("emit_matched_row_index").entered();
-                visit(row_index)
-            }
-        })
-    }?;
-
-    if control_flow == ControlFlow::Break(()) {
-        return Ok((loaded_rows, ControlFlow::Break(())));
-    }
-
-    Ok((loaded_rows, ControlFlow::Continue(())))
-}
-
-fn visit_matching_search_index_rows(
-    index_path: &Path,
-    query_plan: &QueryPlan,
-    scopes: &[QueryScope],
-    include_deleted: bool,
-    only_deleted: bool,
-    visit: impl FnMut(QueryResultRow) -> eyre::Result<ControlFlow<(), ()>>,
-) -> eyre::Result<(usize, ControlFlow<(), ()>)> {
-    let _span = info_span!("load_drive_search_index").entered();
-    let mapped = {
-        let _span = info_span!("map_search_index_file").entered();
-        MappedSearchIndex::open(index_path).wrap_err_with(|| {
-            format!("Failed loading search index from {}", index_path.display())
-        })?
-    };
-
-    let parsed_index = {
-        let _span = info_span!("parse_search_index_for_query").entered();
-        SearchIndexBytes::new(mapped.bytes())
-            .parse_trusted_for_query()
-            .wrap_err_with(|| {
-                format!(
-                    "Failed preparing search index rows from {}",
-                    index_path.display()
-                )
-            })?
-    };
-
-    visit_parsed_search_index_rows(
-        &parsed_index,
-        query_plan,
-        scopes,
-        include_deleted,
-        only_deleted,
-        visit,
-    )
-    .wrap_err_with(|| {
-        format!(
-            "Failed visiting matched search index rows from {}",
-            index_path.display()
-        )
-    })
-}
-
-pub(crate) fn mapped_search_index_has_rows(mapped: &MappedSearchIndex) -> bool {
-    mapped.header.node_count > 0
-}
-
-fn search_index_has_rows(index_path: &Path) -> eyre::Result<bool> {
-    let mapped = MappedSearchIndex::open(index_path)
-        .wrap_err_with(|| format!("Failed loading search index from {}", index_path.display()))?;
-    Ok(mapped_search_index_has_rows(&mapped))
-}
-
 fn collect_matching_row_refs(
-    parsed_index: &crate::search_index::search_index_bytes::ParsedSearchIndex<'_>,
+    parsed_index: &ParsedSearchIndex<'_>,
     query_plan: &QueryPlan,
     scopes: &[QueryScope],
-    include_deleted: bool,
-    only_deleted: bool,
-) -> eyre::Result<(usize, Vec<MatchingRowRef>)> {
+    cancel: Option<&CancellationScope>,
+) -> eyre::Result<(Vec<MatchingRowRef>, ControlFlow<(), ()>)> {
     let _span = info_span!("collect_matching_row_refs").entered();
     let mut rows = Vec::new();
-    let (loaded_rows, control_flow) = visit_matching_parsed_row_indices(
-        parsed_index,
-        query_plan,
-        scopes,
-        include_deleted,
-        only_deleted,
-        |row_index| {
-            let path = {
-                #[cfg(feature = "extended_observability_per_record")]
-                let _span = tracing::debug_span!("read_matching_row_ref_path").entered();
-                parsed_index.row_view(row_index as usize)?.path()
-            };
-
-            {
-                #[cfg(feature = "extended_observability_per_record")]
-                let _span = tracing::debug_span!("push_matching_row_ref").entered();
-                rows.push(MatchingRowRef { row_index, path });
-            };
-            Ok(ControlFlow::Continue(()))
-        },
-    )?;
-
-    if control_flow == ControlFlow::Break(()) {
-        return Ok((loaded_rows, rows));
-    }
-
-    Ok((loaded_rows, rows))
+    let control_flow = visit_matching_row_indices(parsed_index, query_plan, scopes, |row_index| {
+        if cancel.is_some_and(CancellationScope::is_cancelled) {
+            return Ok(ControlFlow::Break(()));
+        }
+        let path = parsed_index.row_view(row_index as usize)?.path();
+        rows.push(MatchingRowRef { row_index, path });
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok((rows, control_flow))
 }
 
 fn materialize_row(
-    parsed_index: &crate::search_index::search_index_bytes::ParsedSearchIndex<'_>,
+    parsed_index: &ParsedSearchIndex<'_>,
     row_index: u32,
 ) -> eyre::Result<QueryResultRow> {
     let row = parsed_index.row_view(row_index as usize)?;
@@ -370,6 +254,92 @@ fn materialize_row(
     })
 }
 
+pub(crate) fn visit_merged_parsed_search_index_rows(
+    base: &ParsedSearchIndex<'_>,
+    overlay: Option<&ParsedSearchIndex<'_>>,
+    query_plan: &QueryPlan,
+    scopes: &[QueryScope],
+    cancel: Option<&CancellationScope>,
+    mut visit: impl FnMut(QueryResultRow) -> eyre::Result<ControlFlow<(), ()>>,
+) -> eyre::Result<(usize, ControlFlow<(), ()>)> {
+    let loaded_rows = base.row_count() + overlay.map_or(0, ParsedSearchIndex::row_count);
+    if cancel.is_some_and(CancellationScope::is_cancelled) {
+        return Ok((loaded_rows, ControlFlow::Break(())));
+    }
+    let Some(overlay) = overlay.filter(|overlay| overlay.row_count() != 0) else {
+        return visit_parsed_search_index_rows(
+            base,
+            query_plan,
+            scopes,
+            query_plan.include_deleted,
+            query_plan.only_deleted,
+            |row| {
+                if cancel.is_some_and(CancellationScope::is_cancelled) {
+                    return Ok(ControlFlow::Break(()));
+                }
+                visit(row)
+            },
+        );
+    };
+
+    // Both states must participate in the merge: a deleted row suppresses a live
+    // base row, and a live replacement suppresses a deleted base row.
+    let (mut base_rows, control_flow) =
+        collect_matching_row_refs(base, query_plan, scopes, cancel)?;
+    if control_flow == ControlFlow::Break(()) {
+        return Ok((loaded_rows, control_flow));
+    }
+    let (mut overlay_rows, control_flow) =
+        collect_matching_row_refs(overlay, query_plan, scopes, cancel)?;
+    if control_flow == ControlFlow::Break(()) {
+        return Ok((loaded_rows, control_flow));
+    }
+    base_rows.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    overlay_rows.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+
+    let mut base_offset = 0_usize;
+    let mut overlay_offset = 0_usize;
+    while base_offset < base_rows.len() || overlay_offset < overlay_rows.len() {
+        if cancel.is_some_and(CancellationScope::is_cancelled) {
+            return Ok((loaded_rows, ControlFlow::Break(())));
+        }
+        let row = match (base_rows.get(base_offset), overlay_rows.get(overlay_offset)) {
+            (Some(base_row), Some(overlay_row)) => {
+                if overlay_row.path <= base_row.path {
+                    if overlay_row.path == base_row.path {
+                        base_offset += 1;
+                    }
+                    overlay_offset += 1;
+                    materialize_row(overlay, overlay_row.row_index)?
+                } else {
+                    base_offset += 1;
+                    materialize_row(base, base_row.row_index)?
+                }
+            }
+            (Some(base_row), None) => {
+                base_offset += 1;
+                materialize_row(base, base_row.row_index)?
+            }
+            (None, Some(overlay_row)) => {
+                overlay_offset += 1;
+                materialize_row(overlay, overlay_row.row_index)?
+            }
+            (None, None) => break,
+        };
+        if !should_include_indexed_row(
+            query_plan.include_deleted,
+            query_plan.only_deleted,
+            row.has_deleted_entries,
+        ) {
+            continue;
+        }
+        if visit(row)? == ControlFlow::Break(()) {
+            return Ok((loaded_rows, ControlFlow::Break(())));
+        }
+    }
+    Ok((loaded_rows, ControlFlow::Continue(())))
+}
+
 pub(crate) fn visit_drive_search_index_rows(
     drive_letter: DriveLetter,
     sync_dir: &Path,
@@ -377,113 +347,60 @@ pub(crate) fn visit_drive_search_index_rows(
     scopes: &[QueryScope],
     include_deleted: bool,
     only_deleted: bool,
-    mut visit: impl FnMut(QueryResultRow) -> eyre::Result<ControlFlow<(), ()>>,
+    visit: impl FnMut(QueryResultRow) -> eyre::Result<ControlFlow<(), ()>>,
 ) -> eyre::Result<usize> {
     let paths = DriveArtifactInfo::new(sync_dir, drive_letter);
     paths.require_base_search_index()?;
-
-    if paths.overlay_index_path.is_file() && search_index_has_rows(&paths.overlay_index_path)? {
-        let base_mapped = MappedSearchIndex::open(&paths.base_index_path).wrap_err_with(|| {
-            format!(
-                "Failed loading base search index for drive {} from {}",
-                drive_letter,
-                paths.base_index_path.display(),
-            )
-        })?;
-        let base_parsed = SearchIndexBytes::new(base_mapped.bytes())
-            .parse_trusted_for_query()
-            .wrap_err_with(|| {
-                format!(
-                    "Failed preparing search index rows from {}",
-                    paths.base_index_path.display()
-                )
-            })?;
-        let overlay_mapped =
-            MappedSearchIndex::open(&paths.overlay_index_path).wrap_err_with(|| {
-                format!(
-                    "Failed loading search index from {}",
-                    paths.overlay_index_path.display()
-                )
-            })?;
-        let overlay_parsed = SearchIndexBytes::new(overlay_mapped.bytes())
-            .parse_trusted_for_query()
-            .wrap_err_with(|| {
-                format!(
-                    "Failed preparing search index rows from {}",
-                    paths.overlay_index_path.display()
-                )
-            })?;
-
-        let (base_loaded_rows, mut base_rows) = collect_matching_row_refs(
-            &base_parsed,
-            query_plan,
-            scopes,
-            include_deleted,
-            only_deleted,
-        )?;
-        let (overlay_loaded_rows, mut overlay_rows) = collect_matching_row_refs(
-            &overlay_parsed,
-            query_plan,
-            scopes,
-            include_deleted,
-            only_deleted,
-        )?;
-
-        base_rows.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        overlay_rows.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-
-        let mut base_offset = 0_usize;
-        let mut overlay_offset = 0_usize;
-        while base_offset < base_rows.len() || overlay_offset < overlay_rows.len() {
-            let row = match (base_rows.get(base_offset), overlay_rows.get(overlay_offset)) {
-                (Some(base_row), Some(overlay_row)) => {
-                    if overlay_row.path <= base_row.path {
-                        if overlay_row.path == base_row.path {
-                            base_offset += 1;
-                        }
-                        overlay_offset += 1;
-                        materialize_row(&overlay_parsed, overlay_row.row_index)?
-                    } else {
-                        base_offset += 1;
-                        materialize_row(&base_parsed, base_row.row_index)?
-                    }
-                }
-                (Some(base_row), None) => {
-                    base_offset += 1;
-                    materialize_row(&base_parsed, base_row.row_index)?
-                }
-                (None, Some(overlay_row)) => {
-                    overlay_offset += 1;
-                    materialize_row(&overlay_parsed, overlay_row.row_index)?
-                }
-                (None, None) => break,
-            };
-            if visit(row).wrap_err_with(|| {
-                format!("Failed visiting matched search index rows for drive {drive_letter}")
-            })? == ControlFlow::Break(())
-            {
-                break;
-            }
-        }
-        return Ok(base_loaded_rows + overlay_loaded_rows);
-    }
-
-    let (loaded_rows, _) = visit_matching_search_index_rows(
-        &paths.base_index_path,
-        query_plan,
-        scopes,
-        include_deleted,
-        only_deleted,
-        &mut visit,
-    )
-    .wrap_err_with(|| {
+    let base = MappedSearchIndex::open(&paths.base_index_path).wrap_err_with(|| {
         format!(
-            "Failed querying base search index for drive {} at {}",
+            "Failed loading base search index for drive {} from {}",
             drive_letter,
             paths.base_index_path.display()
         )
     })?;
-
+    let overlay = base.matching_overlay(&paths)?;
+    let base_parsed = SearchIndexBytes::new(base.bytes())
+        .parse_trusted_for_query()
+        .wrap_err_with(|| {
+            format!(
+                "Failed preparing search index rows from {}",
+                paths.base_index_path.display()
+            )
+        })?;
+    let overlay_parsed = overlay
+        .as_ref()
+        .map(|mapped| SearchIndexBytes::new(mapped.bytes()).parse_trusted_for_query())
+        .transpose()
+        .wrap_err_with(|| {
+            format!(
+                "Failed preparing search index rows from {}",
+                paths.overlay_index_path.display()
+            )
+        })?;
+    let adjusted_plan;
+    let query_plan = if (query_plan.include_deleted, query_plan.only_deleted)
+        == (include_deleted, only_deleted)
+    {
+        query_plan
+    } else {
+        adjusted_plan = QueryPlan {
+            include_deleted,
+            only_deleted,
+            ..query_plan.clone()
+        };
+        &adjusted_plan
+    };
+    let (loaded_rows, _) = visit_merged_parsed_search_index_rows(
+        &base_parsed,
+        overlay_parsed.as_ref(),
+        query_plan,
+        scopes,
+        None,
+        visit,
+    )
+    .wrap_err_with(|| {
+        format!("Failed visiting matched search index rows for drive {drive_letter}")
+    })?;
     Ok(loaded_rows)
 }
 
@@ -493,280 +410,4 @@ struct MatchingRowRef {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::visit_drive_search_index_rows;
-    use super::visit_matching_parsed_row_indices;
-    use crate::domain::DriveLetter;
-    use crate::machine::DriveArtifactInfo;
-    use crate::query::QueryPlan;
-    use crate::query::QueryRule;
-    use crate::query::resolve_query_scopes;
-    use crate::search_index::format::SearchIndexHeader;
-    use crate::search_index::format::SearchIndexPathRow;
-    use crate::search_index::search_index_bytes::ParsedSearchIndex;
-    use crate::search_index::search_index_bytes::SearchIndexBytes;
-    use crate::search_index::search_index_bytes::SearchIndexBytesMut;
-    use std::ops::ControlFlow;
-    use uom::si::information::byte;
-    use uom::si::usize::Information;
-
-    #[test]
-    fn visitor_errors_do_not_claim_an_existing_index_is_missing() -> eyre::Result<()> {
-        for has_overlay in [false, true] {
-            let temp = tempfile::tempdir()?;
-            let paths = DriveArtifactInfo::new(temp.path(), DriveLetter::C);
-            let rows = [SearchIndexPathRow {
-                path: String::from(r"C:\example.jpg").into(),
-                has_deleted_entries: false,
-            }];
-            for index_path in [&paths.base_index_path, &paths.overlay_index_path]
-                .into_iter()
-                .take(usize::from(has_overlay) + 1)
-            {
-                SearchIndexBytesMut::from_rows(
-                    SearchIndexHeader::new(DriveLetter::C, Information::new::<byte>(123), 1),
-                    &rows,
-                )?
-                .write_to_path(index_path)?;
-            }
-
-            let error = visit_drive_search_index_rows(
-                DriveLetter::C,
-                temp.path(),
-                &QueryPlan::single_rule(QueryRule::MatchAll),
-                &[],
-                false,
-                false,
-                |_| eyre::bail!("rules visitor failed: no enclosing git root was found"),
-            )
-            .expect_err("visitor errors must propagate from valid indexes");
-            let report = format!("{error:#}");
-            assert!(report.contains("rules visitor failed"), "{report}");
-            assert!(!report.contains("Fast query requires"), "{report}");
-            assert!(!report.contains("teamy-mft sync"), "{report}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn missing_base_index_reports_the_current_sync_command() -> eyre::Result<()> {
-        for has_overlay in [false, true] {
-            let temp = tempfile::tempdir()?;
-            let paths = DriveArtifactInfo::new(temp.path(), DriveLetter::C);
-            if has_overlay {
-                SearchIndexBytesMut::from_rows(
-                    SearchIndexHeader::new(DriveLetter::C, Information::new::<byte>(123), 1),
-                    &[SearchIndexPathRow {
-                        path: String::from(r"C:\example.jpg").into(),
-                        has_deleted_entries: false,
-                    }],
-                )?
-                .write_to_path(&paths.overlay_index_path)?;
-            }
-
-            let error = visit_drive_search_index_rows(
-                DriveLetter::C,
-                temp.path(),
-                &QueryPlan::single_rule(QueryRule::MatchAll),
-                &[],
-                false,
-                false,
-                |_| unreachable!("a missing base index must prevent row visitation"),
-            )
-            .expect_err("a missing base index must fail even when an overlay exists");
-            let report = format!("{error:#}");
-            assert!(report.contains("Fast query requires"), "{report}");
-            assert!(
-                report.contains("teamy-mft sync --drive-letter-pattern C"),
-                "{report}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_existing_indexes_do_not_report_a_missing_index() -> eyre::Result<()> {
-        for is_directory in [false, true] {
-            let temp = tempfile::tempdir()?;
-            let paths = DriveArtifactInfo::new(temp.path(), DriveLetter::C);
-            if is_directory {
-                std::fs::create_dir(&paths.base_index_path)?;
-            } else {
-                std::fs::write(&paths.base_index_path, b"invalid search index")?;
-            }
-            let error = visit_drive_search_index_rows(
-                DriveLetter::C,
-                temp.path(),
-                &QueryPlan::single_rule(QueryRule::MatchAll),
-                &[],
-                false,
-                false,
-                |_| unreachable!("an invalid index must prevent row visitation"),
-            )
-            .expect_err("invalid indexes must retain their load failure");
-            let report = format!("{error:#}");
-            assert!(!report.contains("Fast query requires"), "{report}");
-            assert!(!report.contains("teamy-mft sync"), "{report}");
-        }
-        Ok(())
-    }
-
-    fn parse_index(rows: &[SearchIndexPathRow]) -> eyre::Result<ParsedSearchIndex<'static>> {
-        let bytes = SearchIndexBytesMut::from_rows(
-            SearchIndexHeader::new(
-                DriveLetter::C,
-                Information::new::<byte>(123),
-                rows.len() as u64,
-            ),
-            rows,
-        )?
-        .into_inner()?;
-        let bytes = Box::leak(bytes.into_boxed_slice());
-        SearchIndexBytes::new(bytes).parse_trusted_for_query()
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn scope_prefilter_excludes_out_of_scope_match_all_rows() -> eyre::Result<()> {
-        let temp_dir = tempfile::tempdir()?;
-        let scope_dir = temp_dir.path().join("alpha").join("beta").join("gamma");
-        let in_scope_file = scope_dir.join("match-one.txt");
-        let nested_in_scope_file = scope_dir.join("nested").join("match-two.txt");
-        let out_of_scope_same_components = temp_dir
-            .path()
-            .join("alpha")
-            .join("other")
-            .join("gamma")
-            .join("beta")
-            .join("mismatch.txt");
-
-        std::fs::create_dir_all(
-            in_scope_file
-                .parent()
-                .expect("in-scope file should have parent"),
-        )?;
-        std::fs::create_dir_all(
-            nested_in_scope_file
-                .parent()
-                .expect("nested in-scope file should have parent"),
-        )?;
-        std::fs::create_dir_all(
-            out_of_scope_same_components
-                .parent()
-                .expect("out-of-scope file should have parent"),
-        )?;
-        std::fs::write(&in_scope_file, [])?;
-        std::fs::write(&nested_in_scope_file, [])?;
-        std::fs::write(&out_of_scope_same_components, [])?;
-
-        let in_scope_file = dunce::canonicalize(in_scope_file)?;
-        let nested_in_scope_file = dunce::canonicalize(nested_in_scope_file)?;
-        let out_of_scope_same_components = dunce::canonicalize(out_of_scope_same_components)?;
-
-        let parsed = parse_index(&[
-            SearchIndexPathRow {
-                path: in_scope_file.to_string_lossy().to_string().into(),
-                has_deleted_entries: false,
-            },
-            SearchIndexPathRow {
-                path: out_of_scope_same_components
-                    .to_string_lossy()
-                    .to_string()
-                    .into(),
-                has_deleted_entries: false,
-            },
-            SearchIndexPathRow {
-                path: nested_in_scope_file.to_string_lossy().to_string().into(),
-                has_deleted_entries: false,
-            },
-        ])?;
-
-        let mut plan = QueryPlan::parse_inputs(&[String::from("<>")])?;
-        plan.r#in = vec![scope_dir.to_string_lossy().to_string()];
-        let scopes = resolve_query_scopes(&plan.r#in)?;
-
-        let mut matching_rows = Vec::new();
-        let (_, control_flow) = visit_matching_parsed_row_indices(
-            &parsed,
-            &plan,
-            scopes.as_slice(),
-            false,
-            false,
-            |row_index| {
-                matching_rows.push(row_index);
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-
-        assert_eq!(control_flow, ControlFlow::Continue(()));
-        assert_eq!(matching_rows, vec![0, 2]);
-
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn multiple_scopes_union_prefilter_matches() -> eyre::Result<()> {
-        let temp_dir = tempfile::tempdir()?;
-        let alpha_dir = temp_dir.path().join("alpha");
-        let beta_dir = temp_dir.path().join("beta");
-        let alpha_file = alpha_dir.join("match-one.txt");
-        let beta_file = beta_dir.join("match-two.txt");
-        let out_of_scope_file = temp_dir.path().join("gamma").join("miss.txt");
-
-        std::fs::create_dir_all(alpha_file.parent().expect("alpha file should have parent"))?;
-        std::fs::create_dir_all(beta_file.parent().expect("beta file should have parent"))?;
-        std::fs::create_dir_all(
-            out_of_scope_file
-                .parent()
-                .expect("out-of-scope file should have parent"),
-        )?;
-        std::fs::write(&alpha_file, [])?;
-        std::fs::write(&beta_file, [])?;
-        std::fs::write(&out_of_scope_file, [])?;
-
-        let alpha_file = dunce::canonicalize(alpha_file)?;
-        let beta_file = dunce::canonicalize(beta_file)?;
-        let out_of_scope_file = dunce::canonicalize(out_of_scope_file)?;
-
-        let parsed = parse_index(&[
-            SearchIndexPathRow {
-                path: alpha_file.to_string_lossy().to_string().into(),
-                has_deleted_entries: false,
-            },
-            SearchIndexPathRow {
-                path: out_of_scope_file.to_string_lossy().to_string().into(),
-                has_deleted_entries: false,
-            },
-            SearchIndexPathRow {
-                path: beta_file.to_string_lossy().to_string().into(),
-                has_deleted_entries: false,
-            },
-        ])?;
-
-        let mut plan = QueryPlan::parse_inputs(&[String::from("<>")])?;
-        plan.r#in = vec![
-            alpha_dir.to_string_lossy().to_string(),
-            beta_dir.to_string_lossy().to_string(),
-        ];
-        let scopes = resolve_query_scopes(&plan.r#in)?;
-
-        let mut matching_rows = Vec::new();
-        let (_, control_flow) = visit_matching_parsed_row_indices(
-            &parsed,
-            &plan,
-            scopes.as_slice(),
-            false,
-            false,
-            |row_index| {
-                matching_rows.push(row_index);
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-
-        assert_eq!(control_flow, ControlFlow::Continue(()));
-        assert_eq!(matching_rows, vec![0, 2]);
-
-        Ok(())
-    }
-}
+mod tests;

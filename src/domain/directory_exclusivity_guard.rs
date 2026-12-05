@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
-/// Exclusivity among cooperating full-sync operations in one directory.
+/// Exclusivity among cooperating cache publications in one directory.
 /// Dropping the guard closes the OS handle; the lock file remains for reuse.
 #[derive(Debug)]
 #[must_use = "hold the guard for the duration of the directory operation"]
@@ -26,7 +26,7 @@ impl DirectoryExclusivityGuard {
             .truncate(false)
             .share_mode(0)
             .open(directory.join(".full-sync.lock"))
-            .wrap_err("Another full sync is active for this cache, or its lock cannot be opened")?;
+            .wrap_err("Another cache publication is active, or its lock cannot be opened")?;
 
         Ok(Self {
             _lock_file: lock_file,

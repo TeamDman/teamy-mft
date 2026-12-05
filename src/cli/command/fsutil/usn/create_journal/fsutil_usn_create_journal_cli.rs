@@ -1,3 +1,4 @@
+use crate::cli::RecoveryCommand;
 use crate::windows_utils::elevation::ensure_elevated;
 use crate::windows_utils::storage::DriveLetterPattern;
 use arbitrary::Arbitrary;
@@ -35,13 +36,13 @@ impl FsutilUsnCreateJournalArgs {
         for drive_letter in drive_letters {
             let status =
                 crate::machine::usn::create_journal(drive_letter, maximum_size, allocation_delta)?;
-            print_usn_journal_status(&status);
+            print_usn_journal_status(&status)?;
         }
         Ok(())
     }
 }
 
-fn print_usn_journal_status(status: &crate::machine::ipc::UsnJournalStatus) {
+fn print_usn_journal_status(status: &crate::machine::ipc::UsnJournalStatus) -> eyre::Result<()> {
     println!("usn-drive-letter={}", status.drive_letter);
     println!("usn-journal-active={}", status.active);
     println!(
@@ -77,8 +78,9 @@ fn print_usn_journal_status(status: &crate::machine::ipc::UsnJournalStatus) {
     if let Some(reason) = &status.inactive_reason {
         println!("usn-inactive-reason={reason}");
         println!(
-            "usn-enable-command=teamy-mft fsutil usn create-journal {}",
-            status.drive_letter
+            "usn-enable-command={}",
+            RecoveryCommand::CreateUsnJournal(status.drive_letter).render()?
         );
     }
+    Ok(())
 }

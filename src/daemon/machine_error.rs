@@ -4,6 +4,7 @@ pub enum MachineErrorKind {
     Unavailable,
     Degraded,
     RequestInvalid,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, vox::facet::Facet)]
@@ -19,6 +20,15 @@ impl std::fmt::Display for MachineError {
 }
 
 impl std::error::Error for MachineError {}
+
+impl From<teamy_cancellation::CancellationError> for MachineError {
+    fn from(error: teamy_cancellation::CancellationError) -> Self {
+        Self {
+            kind: MachineErrorKind::Cancelled,
+            message: error.reason,
+        }
+    }
+}
 
 impl MachineError {
     #[must_use]

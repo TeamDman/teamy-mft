@@ -272,8 +272,8 @@ mod tests {
     use super::matching_row_indices_for_rule;
     use crate::domain::DriveLetter;
     use crate::query::QueryRule;
-    use crate::search_index::format::SearchIndexHeader;
-    use crate::search_index::format::SearchIndexPathRow;
+    use crate::search_index::SearchIndexHeader;
+    use crate::search_index::SearchIndexPathRow;
     use crate::search_index::search_index_bytes::ParsedSearchIndex;
     use crate::search_index::search_index_bytes::SearchIndexBytes;
     use crate::search_index::search_index_bytes::SearchIndexBytesMut;

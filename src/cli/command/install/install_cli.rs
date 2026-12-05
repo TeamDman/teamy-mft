@@ -1,3 +1,5 @@
+use crate::cli::RecoveryCommand;
+use crate::windows_utils::storage::DriveLetterPattern;
 use arbitrary::Arbitrary;
 use eyre::ensure;
 use facet::Facet;
@@ -50,8 +52,14 @@ impl InstallArgs {
 
         info!("Configured machine cache at {}", config.sync_dir.display());
         println!("Configured machine cache at {}", config.sync_dir.display());
-        println!("Run `teamy-mft sync` to publish initial machine-managed snapshots.");
-        println!("Run `teamy-mft install --daemon` to install the machine daemon service.");
+        println!(
+            "Run `{}` to publish initial machine-managed snapshots.",
+            RecoveryCommand::RebuildSearchIndex(DriveLetterPattern::default()).render()?
+        );
+        println!(
+            "Run `{}` to install the machine daemon service.",
+            RecoveryCommand::InstallDaemon.render()?
+        );
         Ok(())
     }
 }

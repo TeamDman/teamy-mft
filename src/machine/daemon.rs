@@ -10,6 +10,7 @@ use crate::machine::ipc::DegradedDriveStatus;
 use crate::machine::ipc::LogStreamRequest;
 use crate::machine::ipc::MachineDaemonRpc;
 use crate::machine::ipc::MachineError;
+use crate::machine::ipc::MachineErrorKind;
 use crate::machine::ipc::PingResponse;
 use crate::machine::ipc::RpcQueryResponse;
 use crate::machine::ipc::StatusRequest;
@@ -27,7 +28,6 @@ use crate::sync::SyncRequest;
 use crate::windows_utils::string::EasyPCWSTR;
 use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
-use eyre::ContextCompat;
 use rustc_hash::FxHashMap;
 use std::ffi::c_void;
 use std::ops::ControlFlow;
@@ -151,6 +151,7 @@ enum DaemonWorkerCommand {
     Sync {
         sync_plan: SyncPlan,
         correlation_id: CorrelationId,
+        cancel: CancellationScope,
         response: oneshot::Sender<Result<(), MachineError>>,
     },
     Flush,
@@ -359,20 +360,7 @@ impl DriveWorkerState {
             self.loading = true;
             let paths = DriveArtifactInfo::new(&self.sync_dir, self.drive);
             let state = (|| -> eyre::Result<LiveDriveState> {
-                if !paths.mft_path.is_file() {
-                    eyre::bail!(
-                        "Drive {} has no published MFT snapshot at {}",
-                        self.drive,
-                        paths.mft_path.display()
-                    );
-                }
-                if !paths.base_index_path.is_file() {
-                    eyre::bail!(
-                        "Drive {} has no published base index at {}",
-                        self.drive,
-                        paths.base_index_path.display()
-                    );
-                }
+                paths.require_base_search_index()?;
                 LiveDriveState::load(&self.sync_dir, paths, cancel)
             })()
             .map_err(|error| {
@@ -613,12 +601,15 @@ impl DaemonWorker {
         &self,
         sync_plan: SyncPlan,
         correlation_id: CorrelationId,
+        cancel: CancellationScope,
     ) -> Result<(), MachineError> {
+        cancel.bail_if_cancelled()?;
         let (response, rx) = oneshot::channel();
         self.tx
             .send(DaemonWorkerCommand::Sync {
                 sync_plan,
                 correlation_id,
+                cancel,
                 response,
             })
             .map_err(|_send_error| MachineError::degraded("daemon worker stopped"))?;
@@ -793,8 +784,13 @@ fn run_daemon_worker(
             Ok(DaemonWorkerCommand::Sync {
                 sync_plan,
                 correlation_id,
+                cancel,
                 response,
             }) => {
+                if let Err(error) = cancel.bail_if_cancelled() {
+                    let _ = response.send(Err(error.into()));
+                    continue;
+                }
                 state.active_jobs += 1;
                 publish_worker_status(state, status);
                 if sync_plan.path.is_none() {
@@ -824,7 +820,10 @@ fn run_daemon_worker(
                 );
                 let result = {
                     let _entered = span.enter();
-                    run_daemon_worker_sync(state, sync_plan, cancellation_scope)
+                    run_daemon_worker_sync(state, sync_plan, &cancel).or_else(|error| {
+                        cancel.bail_if_cancelled()?;
+                        Err(error)
+                    })
                 };
                 state.active_jobs = state.active_jobs.saturating_sub(1);
                 publish_worker_status(state, status);
@@ -1004,18 +1003,12 @@ fn published_drive_cache_available(
     sync_dir: &std::path::Path,
 ) -> eyre::Result<bool> {
     let paths = DriveArtifactInfo::new(sync_dir, drive);
-    Ok(std::fs::metadata(&paths.mft_path)
+    Ok(std::fs::metadata(&paths.base_index_path)
         .map(|metadata| metadata.is_file())
         .or_else(|error| match error.kind() {
             std::io::ErrorKind::NotFound => Ok(false),
             _ => Err(error),
-        })?
-        && std::fs::metadata(&paths.base_index_path)
-            .map(|metadata| metadata.is_file())
-            .or_else(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => Ok(false),
-                _ => Err(error),
-            })?)
+        })?)
 }
 
 fn collect_warm_drive_letters(sync_dir: &std::path::Path) -> Vec<DriveLetter> {
@@ -1026,11 +1019,7 @@ fn collect_warm_drive_letters(sync_dir: &std::path::Path) -> Vec<DriveLetter> {
     .map(|summaries| {
         summaries
             .into_iter()
-            .filter(|summary| {
-                summary.mft_path.is_file()
-                    && summary.base_index_path.is_file()
-                    && summary.warning.is_none()
-            })
+            .filter(|summary| summary.base_index_path.is_file())
             .map(|summary| summary.drive_letter)
             .collect()
     })
@@ -1058,9 +1047,12 @@ impl DaemonRuntimeState {
         request: SyncPlan,
         cancel: &CancellationScope,
     ) -> Result<(), MachineError> {
+        cancel.bail_if_cancelled()?;
         self.flush_dirty_drives(cancel);
+        cancel.bail_if_cancelled()?;
         crate::machine::security::restrict_path_to_owner(&self.sync_dir, &self.owner_sid)
             .map_err(|error| MachineError::degraded(error.to_string()))?;
+        cancel.bail_if_cancelled()?;
         if request.recursive && request.path.is_none() {
             return Err(MachineError::degraded(String::from(
                 "`--recursive` requires a target path",
@@ -1115,7 +1107,15 @@ impl DaemonRuntimeState {
                 self.degraded.remove(&drive);
             }
             for &drive in &sync_result.live_drives {
+                cancel.bail_if_cancelled()?;
+                let start = Instant::now();
+                info!(%drive, "Replaying USN journal changes since the cached snapshot");
                 self.refresh_drive(drive, cancel)?;
+                info!(
+                    %drive,
+                    elapsed_ms = start.elapsed().as_millis(),
+                    "USN journal replay finished"
+                );
                 self.drive_mut(drive)?
                     .flush_published(cancel)
                     .map_err(|error| MachineError::degraded(error.to_string()))?;
@@ -1150,19 +1150,21 @@ impl DaemonRuntimeState {
         drive: DriveLetter,
         cancel: &CancellationScope,
     ) -> Result<(), MachineError> {
+        cancel.bail_if_cancelled()?;
         if let Some(message) = self.degraded.get(&drive).cloned() {
             return Err(MachineError::degraded(message));
         }
 
         if !self.drives.contains_key(&drive) {
             self.loading.insert(drive, "loading".to_owned());
-            let state = self.load_drive_state(drive, cancel).map_err(|error| {
-                let message = format!("Drive {drive} could not be loaded for live query: {error}");
-                self.loading.remove(&drive);
-                self.degraded.insert(drive, message.clone());
-                MachineError::degraded(message)
-            })?;
+            let state = self.load_drive_state(drive, cancel);
             self.loading.remove(&drive);
+            let state = state.or_else(|error| {
+                cancel.bail_if_cancelled()?;
+                let message = format!("Drive {drive} could not be loaded for live query: {error}");
+                self.degraded.insert(drive, message.clone());
+                Err(MachineError::degraded(message))
+            })?;
             self.drives.insert(drive, state);
         }
 
@@ -1173,6 +1175,7 @@ impl DaemonRuntimeState {
             .refresh(cancel);
         if let Err(error) = refresh_result {
             self.drives.remove(&drive);
+            cancel.bail_if_cancelled()?;
             let message = error.to_string();
             let message = format!("Drive {drive} could not be refreshed for live query: {message}");
             self.degraded.insert(drive, message.clone());
@@ -1193,20 +1196,7 @@ impl DaemonRuntimeState {
         cancel: &CancellationScope,
     ) -> eyre::Result<LiveDriveState> {
         let paths = DriveArtifactInfo::new(&self.sync_dir, drive);
-        if !paths.mft_path.is_file() {
-            eyre::bail!(
-                "Drive {} has no published MFT snapshot at {}",
-                drive,
-                paths.mft_path.display()
-            );
-        }
-        if !paths.base_index_path.is_file() {
-            eyre::bail!(
-                "Drive {} has no published base index at {}",
-                drive,
-                paths.base_index_path.display()
-            );
-        }
+        paths.require_base_search_index()?;
         LiveDriveState::load(&self.sync_dir, paths, cancel)
     }
 }
@@ -1519,6 +1509,7 @@ impl MachineDaemonRpc for MachineDaemonService {
         &self,
         sync_plan: SyncPlan,
         logs: vox::Tx<crate::machine::daemon_log::DaemonLogWireEvent>,
+        mut cancel: vox::Rx<u8>,
     ) -> Result<(), MachineError> {
         let correlation_id = next_correlation_id("sync");
         let log_forwarder = spawn_correlation_log_forwarder(correlation_id.clone(), logs);
@@ -1528,33 +1519,14 @@ impl MachineDaemonRpc for MachineDaemonService {
             correlation_id = %correlation_id,
             rpc_method = "sync"
         );
-        let response = async move {
-            if let Some(path) = sync_plan.path.as_deref() {
-                if sync_plan.recursive {
-                    tracing::info!(path, "Starting daemon recursive path sync");
-                } else {
-                    tracing::info!(path, "Starting daemon path sync");
-                }
-            } else {
-                let drive_count = sync_plan
-                    .drive_letter_pattern
-                    .clone()
-                    .into_drive_letters()
-                    .map_err(|error| MachineError::degraded(error.to_string()))?
-                    .len();
-                tracing::info!(
-                    drive_count,
-                    if_exists = ?sync_plan.if_exists,
-                    "Starting daemon sync"
-                );
-            }
-            match worker.sync(sync_plan.clone(), correlation_id.clone()).await {
-                Ok(()) => {
+        let (_, request) =
+            self.cancellation_scope
+                .with_async_child_scope(|request_cancel| async move {
                     if let Some(path) = sync_plan.path.as_deref() {
                         if sync_plan.recursive {
-                            tracing::info!(path, "Daemon recursive path sync completed");
+                            tracing::info!(path, "Starting daemon recursive path sync");
                         } else {
-                            tracing::info!(path, "Daemon path sync completed");
+                            tracing::info!(path, "Starting daemon path sync");
                         }
                     } else {
                         let drive_count = sync_plan
@@ -1563,18 +1535,58 @@ impl MachineDaemonRpc for MachineDaemonService {
                             .into_drive_letters()
                             .map_err(|error| MachineError::degraded(error.to_string()))?
                             .len();
-                        tracing::info!(drive_count, "Daemon sync completed");
+                        tracing::info!(
+                            drive_count,
+                            if_exists = ?sync_plan.if_exists,
+                            "Starting daemon sync"
+                        );
                     }
-                    Ok(())
-                }
-                Err(error) => {
-                    tracing::warn!(error = %error.message, "Daemon sync degraded");
-                    Err(error)
-                }
-            }
-        }
-        .instrument(span)
-        .await;
+                    let sync =
+                        worker.sync(sync_plan.clone(), correlation_id, request_cancel.clone());
+                    tokio::pin!(sync);
+                    let result = tokio::select! {
+                        biased;
+                        response = &mut sync => response,
+                        signal = cancel.recv() => {
+                            let reason = match signal {
+                                Ok(Some(_)) => "Daemon sync cancelled by client",
+                                Ok(None) | Err(_) => "Daemon sync client disconnected",
+                            };
+                            request_cancel.request_cancel(reason);
+                            tracing::info!(%reason, "Stopping daemon sync");
+                            sync.await
+                        }
+                    };
+                    match result {
+                        Ok(()) => {
+                            if let Some(path) = sync_plan.path.as_deref() {
+                                if sync_plan.recursive {
+                                    tracing::info!(path, "Daemon recursive path sync completed");
+                                } else {
+                                    tracing::info!(path, "Daemon path sync completed");
+                                }
+                            } else {
+                                let drive_count = sync_plan
+                                    .drive_letter_pattern
+                                    .clone()
+                                    .into_drive_letters()
+                                    .map_err(|error| MachineError::degraded(error.to_string()))?
+                                    .len();
+                                tracing::info!(drive_count, "Daemon sync completed");
+                            }
+                            Ok(())
+                        }
+                        Err(error) if error.kind == MachineErrorKind::Cancelled => {
+                            tracing::info!(reason = %error.message, "Daemon sync stopped");
+                            Err(error)
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error.message, "Daemon sync degraded");
+                            Err(error)
+                        }
+                    }
+                });
+        let response = request.instrument(span).await;
         stop_log_forwarder(log_forwarder).await;
         response
     }
@@ -1855,8 +1867,7 @@ pub fn run_daemon(
     if service_mode {
         run_windows_service_dispatcher(cancellation_scope)
     } else {
-        let config = MachineConfig::load_if_present()?
-            .wrap_err("Machine config is not installed. Run `teamy-mft install` first.")?;
+        let config = MachineConfig::load()?;
         run_daemon_runtime(config, console_pid, cancellation_scope)
     }
 }
@@ -1865,8 +1876,7 @@ fn run_windows_service_dispatcher(cancellation_scope: CancellationScope) -> eyre
     *SERVICE_CANCELLATION_TOKEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancellation_scope);
-    let config = MachineConfig::load_if_present()?
-        .wrap_err("Machine config is not installed. Run `teamy-mft install` first.")?;
+    let config = MachineConfig::load()?;
     let mut service_name = crate::machine::security::encode_wide(&config.service_name);
     let mut table = [
         SERVICE_TABLE_ENTRYW {
@@ -1888,8 +1898,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows::core::PW
 }
 
 fn service_main_impl() -> eyre::Result<()> {
-    let config = MachineConfig::load_if_present()?
-        .wrap_err("Machine config is not installed. Run `teamy-mft install` first.")?;
+    let config = MachineConfig::load()?;
     let service_name = config.service_name.as_str().easy_pcwstr()?;
     // SAFETY: The service name pointer remains valid for the call and the handler function has the required ABI.
     let handle = unsafe {
@@ -2085,20 +2094,33 @@ fn machine_error_from_panic(
 #[cfg(test)]
 mod tests {
     use super::DaemonRuntimeState;
+    use super::DaemonWorker;
+    use super::DaemonWorkerCommand;
+    use super::DaemonWorkerStatusSnapshot;
     use super::DriveWorker;
     use super::DriveWorkerCommand;
     use super::DriveWorkerRuntimeMode;
     use super::DriveWorkerState;
     use super::DriveWorkerStatusSnapshot;
+    use super::MachineDaemonService;
+    use super::collect_warm_drive_letters;
     use super::run_drive_worker;
     use super::warm_next_drive_worker;
     use crate::cancellation::CancellationToken;
+    use crate::cli::RecoveryCommand;
     use crate::domain::DriveLetter;
     use crate::machine::DriveArtifactInfo;
+    use crate::machine::MachineConfig;
+    use crate::machine::ipc::MachineDaemonRpcClient;
+    use crate::machine::ipc::MachineDaemonRpcDispatcher;
+    use crate::machine::ipc::MachineErrorKind;
+    use crate::machine::ipc::sync_with_client;
     use crate::query::QueryPlan;
-    use crate::search_index::format::SearchIndexHeader;
-    use crate::search_index::format::SearchIndexPathRow;
+    use crate::search_index::SearchIndexHeader;
+    use crate::search_index::SearchIndexPathRow;
     use crate::search_index::search_index_bytes::SearchIndexBytesMut;
+    use crate::sync::SyncPlan;
+    use crate::windows_utils::storage::DriveLetterPattern;
     use rustc_hash::FxHashMap;
     use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
@@ -2165,6 +2187,104 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_live_refresh_leaves_drive_available_for_retry() -> eyre::Result<()> {
+        CancellationToken::new().with_scope(|scope| {
+            let temp_dir = tempfile::tempdir()?;
+            let config = MachineConfig::new(
+                crate::machine::security::current_user_sid_string()?,
+                Some(temp_dir.path().to_path_buf()),
+            );
+            let mut state = DaemonRuntimeState::new(&config, None);
+            scope.request_cancel("cancelled before replay");
+
+            let error = state.refresh_drive(DriveLetter::D, &scope).unwrap_err();
+
+            assert_eq!(error.kind, MachineErrorKind::Cancelled);
+            assert!(state.loading.is_empty());
+            assert!(state.degraded.is_empty());
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn daemon_sync_cancellation_waits_for_worker_and_allows_next_request() -> eyre::Result<()>
+    {
+        CancellationToken::new().with_async_scope(|scope| async move {
+            let temp_dir = tempfile::tempdir()?;
+            let sync_dir = temp_dir.path().to_path_buf();
+            let config = MachineConfig::new(String::new(), Some(sync_dir.clone()));
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let service = MachineDaemonService {
+                config,
+                worker: DaemonWorker {
+                    tx,
+                    status: Arc::new(StdMutex::new(DaemonWorkerStatusSnapshot::default())),
+                    drive_workers: Arc::new(StdMutex::new(FxHashMap::default())),
+                    sync_dir,
+                    cancellation_token: CancellationToken::new(),
+                    cancellation_scope: scope.clone(),
+                },
+                cancellation_scope: scope.clone(),
+            };
+            let (client_link, server_link) = vox::memory_link_pair(16);
+            let server = tokio::spawn(async move {
+                vox::acceptor_on(server_link)
+                    .on_lane(MachineDaemonRpcDispatcher::new(service))
+                    .establish_connection()
+                    .await
+            });
+            let client = vox::initiator_on(client_link)
+                .establish::<MachineDaemonRpcClient>()
+                .await?;
+            let _connection = server.await??;
+            let plan = SyncPlan {
+                drive_letter_pattern: "D".parse()?,
+                ..SyncPlan::default()
+            };
+            let (logs, _logs_rx) = vox::channel();
+            let first_client = client.clone();
+            let first_plan = plan.clone();
+            let (client_signal, sync) = scope.with_async_child_scope(|client_cancel| async move {
+                eyre::Ok(sync_with_client(first_client, first_plan, logs, &client_cancel).await)
+            });
+            let sync = tokio::spawn(sync);
+            let first_rx = rx.clone();
+            let budget = Duration::from_secs(5);
+            let DaemonWorkerCommand::Sync { cancel, response, .. } =
+                tokio::task::spawn_blocking(move || first_rx.recv_timeout(budget)).await??
+            else {
+                panic!("expected drive sync");
+            };
+
+            client_signal.request_cancel("Ctrl+C");
+            tokio::time::timeout(budget, cancel.cancelled()).await?;
+            assert!(!sync.is_finished(), "client must wait for the worker response");
+            assert!(!scope.is_cancelled(), "service scope must remain usable");
+            response
+                .send(Err(cancel.bail_if_cancelled().unwrap_err().into()))
+                .unwrap();
+            let error = tokio::time::timeout(budget, sync).await???.unwrap_err();
+            assert!(
+                matches!(error, vox::VoxError::User(error) if error.kind == MachineErrorKind::Cancelled)
+            );
+
+            let (logs, _followup_logs_rx) = vox::channel();
+            let finish = tokio::task::spawn_blocking(move || {
+                let DaemonWorkerCommand::Sync { cancel, response, .. } = rx.recv_timeout(budget)?
+                else {
+                    panic!("expected a second drive sync");
+                };
+                cancel.bail_if_cancelled()?;
+                response.send(Ok(())).unwrap();
+                eyre::Ok(())
+            });
+            tokio::time::timeout(budget, sync_with_client(client, plan, logs, &scope)).await??;
+            finish.await??;
+            Ok(())
+        }).await
+    }
+
+    #[test]
     fn drive_query_load_failure_without_cancel_reports_degraded() -> eyre::Result<()> {
         CancellationToken::new().with_scope(|scope| {
             let temp_dir = tempfile::tempdir()?;
@@ -2179,11 +2299,9 @@ mod tests {
                 .query_with_cancel(&QueryPlan::new("music"), &cancel)
                 .expect_err("missing published files should degrade when not cancelled");
 
-            assert!(
-                error
-                    .message
-                    .contains("Drive Z has no published MFT snapshot")
-            );
+            assert!(error.message.contains(
+                &RecoveryCommand::RebuildSearchIndex(DriveLetterPattern("Z".into())).render()?
+            ));
             assert!(!cancel.is_cancelled());
             Ok(())
         })
@@ -2350,8 +2468,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_next_drive_worker_creates_live_observed_worker_with_snapshot_fallback()
-    -> eyre::Result<()> {
+    fn warm_next_drive_worker_uses_published_index_without_raw_mft() -> eyre::Result<()> {
         CancellationToken::new().with_scope(|scope| {
             let temp_dir = tempfile::tempdir()?;
             let paths = DriveArtifactInfo::new(temp_dir.path(), DriveLetter::C);
@@ -2361,7 +2478,6 @@ mod tests {
                     .parent()
                     .expect("published index path should have a parent"),
             )?;
-            std::fs::write(&paths.mft_path, b"not a real mft snapshot")?;
             SearchIndexBytesMut::from_rows(
                 SearchIndexHeader::new(DriveLetter::C, Information::new::<byte>(123), 1),
                 &[SearchIndexPathRow {
@@ -2370,6 +2486,10 @@ mod tests {
                 }],
             )?
             .write_to_path(&paths.base_index_path)?;
+            assert!(!paths.mft_path.exists());
+
+            let warm_drive_letters = collect_warm_drive_letters(temp_dir.path());
+            assert_eq!(warm_drive_letters, vec![DriveLetter::C]);
 
             let mut state = DaemonRuntimeState {
                 owner_sid: String::new(),
@@ -2379,7 +2499,7 @@ mod tests {
                 degraded: FxHashMap::default(),
                 loading: FxHashMap::default(),
                 active_jobs: 0,
-                warm_drive_letters: vec![DriveLetter::C],
+                warm_drive_letters,
                 next_warm_drive_index: 0,
                 warm_not_before: Instant::now()
                     .checked_sub(Duration::from_secs(1))

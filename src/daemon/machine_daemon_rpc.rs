@@ -36,6 +36,7 @@ pub trait MachineDaemonRpc {
         &self,
         sync_plan: SyncPlan,
         logs: vox::Tx<DaemonLogWireEvent>,
+        cancel: vox::Rx<u8>,
     ) -> Result<(), MachineError>;
 
     async fn status(

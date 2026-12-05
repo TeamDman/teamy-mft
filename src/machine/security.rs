@@ -5,6 +5,7 @@
     reason = "Windows token and SID interop requires raw pointer FFI that is localized in this module"
 )]
 
+use crate::cli::RecoveryCommand;
 use crate::windows_utils::string::EasyPCWSTR;
 use eyre::WrapErr;
 use std::ffi::c_void;
@@ -727,10 +728,14 @@ pub fn warn_if_path_protection_disabled(path: &Path, status: &PathProtectionStat
     if status.protection_enabled() {
         return;
     }
+    let recovery = RecoveryCommand::EnableCacheProtection.render().map_or_else(
+        |error| format!("Could not render the recovery command: {error}"),
+        |command| format!("Run `{command}` before normal daemon-backed use."),
+    );
     tracing::warn!(
         sync_dir = %path.display(),
         broad_read_grant_present = status.broad_read_grant_present,
-        "Machine cache protection is disabled; this can be expected while developing teamy-mft locally or primarily using teamy-mft without the daemon. Run `teamy-mft protection enable` before normal daemon-backed use."
+        "Machine cache protection is disabled; this can be expected while developing teamy-mft locally or primarily using teamy-mft without the daemon. {recovery}"
     );
 }
 

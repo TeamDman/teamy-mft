@@ -8,6 +8,7 @@ use crate::sync::SyncPlan;
 use crate::sync::SyncRequest;
 use crate::sync::sync_path_into_published_overlay;
 use crate::sync::sync_path_recursively_into_published_overlay;
+use crate::windows_utils::elevation::ensure_elevated;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
@@ -51,16 +52,18 @@ impl SyncArgs {
         );
 
         if self.daemon {
+            cancellation_scope.bail_if_cancelled()?;
             let config = MachineConfig::load_for_client()?;
             ipc::ensure_daemon_ready(&config)?;
             let (logs_tx, logs_rx) = vox::channel::<DaemonLogWireEvent>();
             let log_drain = spawn_stderr_log_drain(logs_rx);
-            let result = ipc::sync(&config, plan, logs_tx);
+            let result = ipc::sync(&config, plan, logs_tx, cancellation_scope);
             let _ = log_drain.join();
             result?;
         } else {
             let sync_dir = MachineConfig::load()?.sync_dir;
             if let Some(path) = plan.path.as_deref() {
+                ensure_elevated(console_pid)?;
                 let drive_letter = if plan.recursive {
                     sync_path_recursively_into_published_overlay(&sync_dir, path)?
                 } else {

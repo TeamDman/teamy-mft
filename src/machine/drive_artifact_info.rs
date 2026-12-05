@@ -1,8 +1,10 @@
+use crate::cli::RecoveryCommand;
 use crate::domain::DriveLetter;
 use crate::machine::config::CHECKPOINT_FILE_EXTENSION;
 use crate::machine::config::MFT_CACHE_FILE_EXTENSION;
 use crate::machine::config::OVERLAY_SEARCH_INDEX_FILE_EXTENSION;
 use crate::machine::config::SEARCH_INDEX_FILE_EXTENSION;
+use crate::windows_utils::storage::DriveLetterPattern;
 use eyre::Context;
 use std::path::Path;
 use std::path::PathBuf;
@@ -44,9 +46,12 @@ impl DriveArtifactInfo {
             ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 eyre::bail!(
-                    "Fast query requires {}. Run `teamy-mft sync --drive-letter-pattern {}` first.",
+                    "Fast query requires {}. Run `{}` first.",
                     self.base_index_path.display(),
-                    self.drive_letter
+                    RecoveryCommand::RebuildSearchIndex(DriveLetterPattern(
+                        self.drive_letter.to_string()
+                    ))
+                    .render()?
                 );
             }
             Err(error) => {

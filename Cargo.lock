@@ -2118,9 +2118,9 @@ dependencies = [
 
 [[package]]
 name = "teamy-cancellation"
-version = "0.8.1"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17559a67c282ae8f3ed14bfe40e73ef029bf48e3ba57ab034021cd38b5b9873b"
+checksum = "abbb2cb7ec11da6149c4a4473def4747f498aae5148af709ec90cd8b215b713c"
 dependencies = [
  "ctrlc",
  "eyre",

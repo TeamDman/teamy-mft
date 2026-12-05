@@ -108,6 +108,7 @@ mod tests {
             &self,
             sync_plan: sync::SyncPlan,
             logs: vox::Tx<DaemonLogWireEvent>,
+            _cancel: vox::Rx<u8>,
         ) -> Result<(), MachineError> {
             assert_eq!(usize::from(sync_plan.parallel), self.expected_sync_parallel);
             assert_eq!(sync_plan.drive_letter_pattern.as_ref(), "CD");
@@ -286,7 +287,8 @@ mod tests {
                     drive_letter_pattern: "CD".parse().unwrap(),
                     ..Default::default()
                 };
-                client.sync(plan, logs_tx).await.unwrap();
+                let (_cancel_tx, cancel_rx) = vox::channel::<u8>();
+                client.sync(plan, logs_tx, cancel_rx).await.unwrap();
                 logs.await.unwrap();
             }
         })

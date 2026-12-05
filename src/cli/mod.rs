@@ -1,11 +1,13 @@
 pub mod command;
 pub mod global_args;
+mod recovery_command;
 use crate::cli::command::Command;
 use crate::cli::global_args::GlobalArgs;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::FigueBuiltins;
 use figue::{self as args};
+pub use recovery_command::RecoveryCommand;
 use teamy_cancellation::CancellationScope;
 
 /// Teamy MFT command-line interface.

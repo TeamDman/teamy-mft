@@ -17,7 +17,6 @@ pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\teamy-mft-daemon";
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const MFT_CACHE_FILE_EXTENSION: &str = ".mft";
 pub const SEARCH_INDEX_FILE_EXTENSION: &str = ".mft_search_index";
-pub const SEARCH_INDEX_TEMP_FILE_EXTENSION: &str = "mft_search_index.tmp";
 pub const OVERLAY_SEARCH_INDEX_FILE_EXTENSION: &str = ".mft_overlay_search_index";
 pub const OVERLAY_SEARCH_INDEX_TEMP_FILE_EXTENSION: &str = "mft_overlay_search_index.tmp";
 pub const CHECKPOINT_FILE_EXTENSION: &str = ".mft_checkpoint.json";
