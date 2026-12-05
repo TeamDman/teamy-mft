@@ -6,6 +6,9 @@ use crate::windows_utils::storage::DriveLetterPattern;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
+use std::io::Write;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug, Default)]
 pub struct RulesListArgs {
@@ -22,7 +25,8 @@ impl RulesListArgs {
     ///
     /// Returns an error if the machine cache is unavailable, drive letters cannot be resolved,
     /// or discovered rules files cannot be parsed.
-    pub fn invoke(self) -> eyre::Result<()> {
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<()> {
+        cancellation_scope.bail_if_cancelled()?;
         let profile = normalize_profile_name(self.profile.as_deref())?;
         let sync_dir = MachineConfig::load()?.sync_dir;
         let drive_letters = self.drive_letter_pattern.into_drive_letters()?;
@@ -32,24 +36,28 @@ impl RulesListArgs {
             &sync_dir,
             profile.as_deref(),
         )?;
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
         for file in rules.files() {
-            println!("file={}", file.path.display());
+            writeln!(writer, "file={}", file.path.display())?;
             if let Some(profile_name) = &file.profile {
-                println!("profile={profile_name}");
+                writeln!(writer, "profile={profile_name}")?;
             } else {
-                println!("profile={DEFAULT_PROFILE_NAME}");
+                writeln!(writer, "profile={DEFAULT_PROFILE_NAME}")?;
             }
             for rule in &file.rules {
-                println!("  line={}: {}", rule.line_number, rule.render());
+                writeln!(writer, "  line={}: {}", rule.line_number, rule.render())?;
             }
         }
         if rules.files().is_empty() {
-            println!(
+            writeln!(
+                writer,
                 "No {} files discovered for profile {}.",
                 crate::query::RULES_FILE_EXTENSION,
                 profile.as_deref().unwrap_or(DEFAULT_PROFILE_NAME)
-            );
+            )?;
         }
+        writer.flush()?;
 
         Ok(())
     }

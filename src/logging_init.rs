@@ -397,6 +397,16 @@ fn tracy_log_filter() -> eyre::Result<EnvFilter> {
         .map_err(Into::into)
 }
 
+#[expect(
+    clippy::disallowed_macros,
+    reason = "Logging initialization failed, so this bootstrap diagnostic cannot rely on the requested subscriber"
+)]
+fn report_logging_init_failure(error: &dyn std::fmt::Display) {
+    eprintln!(
+        "Failed to initialize tracing subscriber - are you running `cargo test`? If so, multiple test entrypoints may be running from the same process. https://github.com/tokio-rs/console/issues/505 : {error}"
+    );
+}
+
 /// Initialize logging with an explicit source for local events.
 /// Forwarded service events retain their service prefix.
 ///
@@ -436,9 +446,11 @@ pub fn init_logging(
 
     let subscriber = subscriber.with(stderr_layer);
     let subscriber = subscriber.with(crate::machine::daemon_log::DaemonTraceLayer);
-    let subscriber = subscriber.with(global_args.stop_after.as_ref().map(|stop_after| {
-        crate::cancellation::StopAfterLayer::new(stop_after, cancellation_token)
-    }));
+    let subscriber = subscriber.with(
+        global_args
+            .stop_after
+            .stop_after_span_layer(cancellation_token),
+    );
 
     let json_log_path = match global_args.log_file.as_ref() {
         None => None,
@@ -462,12 +474,15 @@ pub fn init_logging(
                 .expect("failed to clone json log file handle")
         });
 
-        let json_layer = tracing_subscriber::fmt::layer()
-            .event_format(tracing_subscriber::fmt::format().json())
-            .with_file(true)
-            .with_target(false)
-            .with_line_number(true)
-            .with_writer(json_writer)
+        let diagnostics = teamy_tracing::Diagnostics::default();
+        let json_layer = teamy_tracing::json_layer(json_writer, diagnostics.clone())
+            .event_format(
+                teamy_tracing::FacetJson::default()
+                    .with_diagnostics(diagnostics)
+                    .with_file(true)
+                    .with_target(false)
+                    .with_line_number(true),
+            )
             .with_filter(default_log_filter(global_args)?);
         Some(json_layer)
     } else {
@@ -482,9 +497,7 @@ pub fn init_logging(
     );
 
     if let Err(error) = subscriber.try_init() {
-        eprintln!(
-            "Failed to initialize tracing subscriber - are you running `cargo test`? If so, multiple test entrypoints may be running from the same process. https://github.com/tokio-rs/console/issues/505 : {error}"
-        );
+        report_logging_init_failure(&error);
         return Ok(());
     }
 

@@ -2118,12 +2118,16 @@ dependencies = [
 
 [[package]]
 name = "teamy-cancellation"
-version = "0.8.3"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abbb2cb7ec11da6149c4a4473def4747f498aae5148af709ec90cd8b215b713c"
+checksum = "2ec44ed98c64053800f9e8759a6f6431b3ce8a5d141ea4cb9278d5c346a76cd8"
 dependencies = [
+ "arbitrary",
  "ctrlc",
  "eyre",
+ "humantime",
+ "teamy-facet",
+ "teamy-figue",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2384,6 +2388,7 @@ dependencies = [
  "teamy-facet",
  "teamy-facet-json",
  "teamy-figue",
+ "teamy-tracing",
  "teamy-uom-extensions",
  "teamy-vox",
  "teamy-vox-stream",
@@ -2461,6 +2466,19 @@ dependencies = [
  "blake3",
  "taxon",
  "teamy-facet-value",
+]
+
+[[package]]
+name = "teamy-tracing"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16a4b6270a908b862cd4fe93de4ca452a69f9ac0151b01c03de8901bb5f0e334"
+dependencies = [
+ "teamy-facet",
+ "teamy-facet-format",
+ "teamy-facet-json",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2892,16 +2910,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tracing-serde"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "704b1aeb7be0d0a84fc9828cae51dab5970fee5088f83d1dd7ee6f6246fc6ff1"
-dependencies = [
- "serde",
- "tracing-core",
-]
-
-[[package]]
 name = "tracing-subscriber"
 version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2911,15 +2919,12 @@ dependencies = [
  "nu-ansi-term",
  "once_cell",
  "regex-automata",
- "serde",
- "serde_json",
  "sharded-slab",
  "smallvec 1.15.2",
  "thread_local",
  "tracing",
  "tracing-core",
  "tracing-log",
- "tracing-serde",
 ]
 
 [[package]]

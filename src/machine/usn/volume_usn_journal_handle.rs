@@ -265,7 +265,7 @@ impl VolumeUsnJournalHandle {
                         "The volume change journal is not active for drive {}. Run `{}` to enable it.",
                         self.drive_letter,
                         RecoveryCommand::CreateUsnJournal(self.drive_letter).render()?
-                    )
+                    );
                 }
                 Err(eyre::eyre!(
                     "Failed querying USN journal metadata for {}. \

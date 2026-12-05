@@ -100,7 +100,7 @@ fn root_self_link_is_not_an_indexed_component() {
     let (frn, record) = IndexedFileRecord::from_record_bytes(&bytes).unwrap();
     assert_eq!(frn, root_frn);
     assert!(record.is_directory);
-    assert!(record.links.is_empty());
+    assert_eq!(record.links, Vec::new());
 }
 
 #[test]

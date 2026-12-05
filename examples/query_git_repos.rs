@@ -11,6 +11,8 @@
 //!
 //! Requires a synced MFT index. Run `teamy-mft sync` first if needed.
 
+use std::io::Write;
+use teamy_cancellation::CancellableWriter;
 use teamy_mft::cancellation::install_ctrlc_handler;
 use teamy_mft::cli::command::query::QueryArgs;
 use teamy_mft::query::ControlFlow;
@@ -29,13 +31,16 @@ fn main() -> eyre::Result<()> {
             ))),
             ..Default::default()
         };
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, &cancel);
         query.visit_rows(&cancel, |row| {
             // path is the .git dir; print its parent (the repo root)
             if let Some(repo_root) = row.parent() {
-                println!("{}", repo_root.display());
+                writeln!(writer, "{}", repo_root.display())?;
             }
             Ok(ControlFlow::Continue(()))
         })?;
+        writer.flush()?;
 
         Ok(())
     })

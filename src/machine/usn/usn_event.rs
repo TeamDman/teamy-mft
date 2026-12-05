@@ -205,8 +205,10 @@ impl UsnEvent {
         }
 
         let units = record_bytes[name_offset..name_end]
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
             .collect::<Vec<_>>();
         String::from_utf16(&units).wrap_err("USN record filename was not valid UTF-16")
     }

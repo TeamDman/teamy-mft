@@ -64,7 +64,7 @@ unsafe extern "system" fn handle_console_control(ctrl_type: u32) -> windows::cor
 
     let now = crate::machine::config::current_unix_ms();
     let previous = LAST_INTERRUPT_UNIX_MS.swap(now, Ordering::Relaxed);
-    eprintln!("\x1b[31m^C\x1b[0m");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\x1b[31m^C\x1b[0m\n");
 
     if !GRACEFUL_CANCELLATION_ENABLED.load(Ordering::Relaxed) {
         return false.into();

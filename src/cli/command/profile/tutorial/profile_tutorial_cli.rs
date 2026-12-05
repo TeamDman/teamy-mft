@@ -1,6 +1,9 @@
 use crate::query::RULES_FILE_EXTENSION;
 use arbitrary::Arbitrary;
 use facet::Facet;
+use std::io::Write;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug, Default)]
 pub struct ProfileTutorialArgs;
@@ -11,8 +14,11 @@ impl ProfileTutorialArgs {
     /// # Errors
     ///
     /// This command does not currently return operational errors.
-    pub fn invoke(self) -> eyre::Result<()> {
-        println!(
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<()> {
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
+        writeln!(
+            writer,
             "\
 Teamy MFT profiles are named query-rule overlays built from `{RULES_FILE_EXTENSION}` files discovered using teamy-mft.
 
@@ -64,7 +70,8 @@ Suggested workflow:
 4. Run `teamy-mft sync teamy-mft-rules-20260607-120000.my-profile-123.teamy_mft_rules` after creating a new project rules file so query discovery can find its path.
 5. Run `teamy-mft query <needle> --profile my-profile-123` to search with that narrowed view.
 6. Run `teamy-mft rules list --profile my-profile-123` to inspect the effective rules."
-        );
+        )?;
+        writer.flush()?;
 
         Ok(())
     }

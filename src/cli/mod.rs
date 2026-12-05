@@ -305,4 +305,25 @@ mod tests {
             assert_eq!(args.poll_ms, Some(250));
         }
     }
+
+    #[test]
+    fn global_args_parse_stop_after_span_and_duration() {
+        let cli: Cli = figue::from_slice(&[
+            "--stop-after",
+            "visit_rows",
+            "--stop-after-duration",
+            "2s",
+            "status",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            cli.global_args.stop_after.stop_after_span.as_deref(),
+            Some("visit_rows")
+        );
+        assert_eq!(
+            cli.global_args.stop_after.stop_after_duration.as_deref(),
+            Some("2s")
+        );
+    }
 }

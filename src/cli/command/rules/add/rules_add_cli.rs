@@ -13,6 +13,8 @@ use figue::{self as args};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug, Default)]
 pub struct RulesAddArgs {
@@ -45,7 +47,8 @@ impl RulesAddArgs {
         clippy::too_many_lines,
         reason = "Rule mutation stays procedural here to keep the file-selection flow direct"
     )]
-    pub fn invoke(self) -> eyre::Result<()> {
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<()> {
+        cancellation_scope.bail_if_cancelled()?;
         let profile = normalize_profile_name(self.profile.as_deref())?;
         let pattern = self.pattern.trim();
         let rendered_rule = match self.directive {
@@ -113,13 +116,17 @@ impl RulesAddArgs {
             .map(|file| file.path.clone())
             .collect::<Vec<_>>();
         if !matching_files.is_empty() {
-            println!(
+            let mut stdout = std::io::stdout().lock();
+            let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
+            writeln!(
+                writer,
                 "Rule already present in {} discovered file(s):",
                 matching_files.len()
-            );
+            )?;
             for path in matching_files {
-                println!("{}", path.display());
+                writeln!(writer, "{}", path.display())?;
             }
+            writer.flush()?;
             return Ok(());
         }
 
@@ -183,8 +190,15 @@ impl RulesAddArgs {
         } else {
             String::new()
         };
+        let mut stdout = std::io::stdout().lock();
+        let mut stdout_writer = CancellableWriter::new(&mut stdout, cancellation_scope);
         if existing.lines().any(|line| line.trim() == rendered_rule) {
-            println!("Rule already present in {}", rules_path.display());
+            writeln!(
+                stdout_writer,
+                "Rule already present in {}",
+                rules_path.display()
+            )?;
+            stdout_writer.flush()?;
             return Ok(());
         }
 
@@ -195,7 +209,7 @@ impl RulesAddArgs {
         let mut writer = std::io::BufWriter::new(file);
         writeln!(writer, "{rendered_rule}")?;
         writer.flush()?;
-        println!("Added rule to {}", rules_path.display());
+        writeln!(stdout_writer, "Added rule to {}", rules_path.display())?;
         if !discovered
             .iter()
             .any(|file| file.path.as_path() == rules_path.as_path())
@@ -203,21 +217,24 @@ impl RulesAddArgs {
             let rendered_rules_path = rules_path.to_string_lossy().into_owned();
             match crate::sync::sync_path_into_published_overlay(&sync_dir, &rendered_rules_path) {
                 Ok(drive_letter) => {
-                    println!(
+                    writeln!(
+                        stdout_writer,
                         "Ran `teamy-mft sync {}` automatically and updated the published overlay for drive {}.",
                         rules_path.display(),
                         drive_letter
-                    );
+                    )?;
                 }
                 Err(error) => {
-                    println!(
+                    writeln!(
+                        stdout_writer,
                         "Tried running `teamy-mft sync {}` automatically, but it failed: {}",
                         rules_path.display(),
                         error
-                    );
+                    )?;
                 }
             }
         }
+        stdout_writer.flush()?;
         Ok(())
     }
 }

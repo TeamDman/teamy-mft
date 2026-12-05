@@ -106,17 +106,11 @@ impl SearchIndexSerializationTables {
             }
 
             if let Some(terminal_segment_id) = terminal_segment_id {
-                let normalized = &segment_entries[terminal_segment_id as usize].1;
-                if let Some(normalized_suffix) = normalized
-                    .rfind('.')
-                    .filter(|&dot| dot + 1 < normalized.len())
-                    .map(|dot| &normalized[dot..])
-                {
-                    extension_postings_by_suffix
-                        .entry(normalized_suffix.to_owned())
-                        .or_default()
-                        .push(row_index);
-                }
+                Self::record_terminal_extension(
+                    &segment_entries[terminal_segment_id as usize].1,
+                    row_index,
+                    &mut extension_postings_by_suffix,
+                );
             }
 
             terminals.push((parent_node_index, row.has_deleted_entries));
@@ -140,6 +134,23 @@ impl SearchIndexSerializationTables {
             path_nodes,
             terminals,
         })
+    }
+
+    fn record_terminal_extension(
+        normalized_terminal: &str,
+        row_index: u32,
+        extension_postings_by_suffix: &mut BTreeMap<String, Vec<u32>>,
+    ) {
+        if let Some(normalized_suffix) = normalized_terminal
+            .rfind('.')
+            .filter(|&dot| dot + 1 < normalized_terminal.len())
+            .map(|dot| &normalized_terminal[dot..])
+        {
+            extension_postings_by_suffix
+                .entry(normalized_suffix.to_owned())
+                .or_default()
+                .push(row_index);
+        }
     }
     #[expect(
         clippy::too_many_lines,

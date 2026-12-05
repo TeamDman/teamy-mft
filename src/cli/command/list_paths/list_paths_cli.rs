@@ -11,8 +11,10 @@ use mft::attribute::MftAttributeContent;
 use mft::attribute::x30::FileNamespace;
 use rustc_hash::FxHashMap;
 use std::io::Cursor;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
+use teamy_cancellation::CancellableWriter;
 use teamy_cancellation::CancellationScope;
 use tracing::info;
 use tracing::warn;
@@ -59,7 +61,11 @@ impl ListPathsArgs {
             .filter(|p| p.is_file())
             .collect();
 
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
+
         for mft_file_path in &mft_files {
+            cancellation_scope.bail_if_cancelled()?;
             let mft_file = MftFile::from_path(mft_file_path, cancellation_scope)?;
             let mft_bytes: &[u8] = &mft_file;
             info!("Loaded MFT file: {}", mft_file_path.display());
@@ -89,6 +95,7 @@ impl ListPathsArgs {
             };
 
             for entry in parser.iter_entries() {
+                cancellation_scope.bail_if_cancelled()?;
                 let entry = match entry {
                     Ok(x) => x,
                     Err(e) => {
@@ -167,11 +174,12 @@ impl ListPathsArgs {
                         full.push_str(comp);
                     }
                     if seen.insert(full.clone()) {
-                        println!("{full}");
+                        writeln!(&mut writer, "{full}")?;
                     }
                 }
             }
         }
+        writer.flush()?;
         Ok(())
     }
 }

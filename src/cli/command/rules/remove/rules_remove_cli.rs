@@ -9,7 +9,10 @@ use crate::windows_utils::storage::DriveLetterPattern;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
+use std::io::Write;
 use std::path::PathBuf;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug, Default)]
 pub struct RulesRemoveArgs {
@@ -42,7 +45,8 @@ impl RulesRemoveArgs {
         clippy::too_many_lines,
         reason = "Rule mutation stays procedural here to keep the file-selection flow direct"
     )]
-    pub fn invoke(self) -> eyre::Result<()> {
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<()> {
+        cancellation_scope.bail_if_cancelled()?;
         let profile = normalize_profile_name(self.profile.as_deref())?;
         let pattern = self.pattern.trim();
         let rendered_rule = match self.directive {
@@ -138,19 +142,24 @@ impl RulesRemoveArgs {
                 .collect::<Vec<_>>()
         };
 
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
         if selected_paths.is_empty() {
-            println!(
+            writeln!(
+                writer,
                 "No discovered {} files contain rule `{}` for profile {}.",
                 RULES_FILE_EXTENSION,
                 rendered_rule,
                 profile.as_deref().unwrap_or(DEFAULT_PROFILE_NAME)
-            );
+            )?;
+            writer.flush()?;
             return Ok(());
         }
 
         let sync_dir = MachineConfig::load()?.sync_dir;
         let mut removed_any = false;
         for rules_path in selected_paths {
+            cancellation_scope.bail_if_cancelled()?;
             if !rules_path.is_file() {
                 continue;
             }
@@ -170,43 +179,53 @@ impl RulesRemoveArgs {
 
             if rewritten.trim().is_empty() {
                 std::fs::remove_file(&rules_path)?;
-                println!(
+                writeln!(
+                    writer,
                     "Removed `{}` from {} and deleted the now-empty rules file",
                     rendered_rule,
                     rules_path.display()
-                );
+                )?;
                 let rendered_rules_path = rules_path.to_string_lossy().into_owned();
                 match crate::sync::sync_path_into_published_overlay(&sync_dir, &rendered_rules_path)
                 {
                     Ok(drive_letter) => {
-                        println!(
+                        writeln!(
+                            writer,
                             "Ran `teamy-mft sync {}` automatically and updated the published overlay for drive {}.",
                             rules_path.display(),
                             drive_letter
-                        );
+                        )?;
                     }
                     Err(error) => {
-                        println!(
+                        writeln!(
+                            writer,
                             "Tried running `teamy-mft sync {}` automatically, but it failed: {}",
                             rules_path.display(),
                             error
-                        );
+                        )?;
                     }
                 }
             } else {
                 std::fs::write(&rules_path, rewritten)?;
-                println!("Removed `{}` from {}", rendered_rule, rules_path.display());
+                writeln!(
+                    writer,
+                    "Removed `{}` from {}",
+                    rendered_rule,
+                    rules_path.display()
+                )?;
             }
             removed_any = true;
         }
 
         if !removed_any {
-            println!(
+            writeln!(
+                writer,
                 "Rule `{}` was already absent for profile {}.",
                 rendered_rule,
                 profile.as_deref().unwrap_or(DEFAULT_PROFILE_NAME)
-            );
+            )?;
         }
+        writer.flush()?;
 
         Ok(())
     }

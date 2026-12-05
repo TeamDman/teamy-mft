@@ -266,8 +266,7 @@ impl DriveWorker {
     fn snapshot(&self) -> DriveWorkerStatusSnapshot {
         self.status
             .lock()
-            .map(|snapshot| snapshot.clone())
-            .unwrap_or_default()
+            .map_or_default(|snapshot| snapshot.clone())
     }
 
     fn flush(&self) {
@@ -621,8 +620,7 @@ impl DaemonWorker {
         let mut snapshot = self
             .status
             .lock()
-            .map(|snapshot| snapshot.clone())
-            .unwrap_or_default();
+            .map_or_default(|snapshot| snapshot.clone());
         if let Ok(workers) = self.drive_workers.lock() {
             for (&drive, worker) in workers.iter() {
                 let drive_status = worker.snapshot();
@@ -1016,14 +1014,13 @@ fn collect_warm_drive_letters(sync_dir: &std::path::Path) -> Vec<DriveLetter> {
         sync_dir,
         &crate::windows_utils::storage::DriveLetterPattern("*".to_owned()),
     )
-    .map(|summaries| {
+    .map_or_default(|summaries| {
         summaries
             .into_iter()
             .filter(|summary| summary.base_index_path.is_file())
             .map(|summary| summary.drive_letter)
             .collect()
     })
-    .unwrap_or_default()
 }
 
 impl DaemonRuntimeState {
@@ -1893,7 +1890,7 @@ fn run_windows_service_dispatcher(cancellation_scope: CancellationScope) -> eyre
 
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows::core::PWSTR) {
     if let Err(error) = service_main_impl() {
-        eprintln!("teamy-mft daemon service failed: {error:?}");
+        tracing::error!(error = ?error, "teamy-mft daemon service failed");
     }
 }
 
@@ -2178,7 +2175,7 @@ mod tests {
 
             let result = state.query_with_cancel(&QueryPlan::new("music"), &cancel)?;
 
-            assert!(result.rows.is_empty());
+            assert_eq!(result.rows, Vec::new());
             assert!(result.degraded.is_none());
             assert!(state.snapshot_only.is_none());
             assert!(state.degraded.is_none());

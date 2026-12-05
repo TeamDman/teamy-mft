@@ -55,7 +55,11 @@ impl UsnReadBatch {
             let event = match major_version {
                 2 => UsnEvent::from_record_v2(&bytes[offset..offset + record_length])?,
                 3 => UsnEvent::from_record_v3(&bytes[offset..offset + record_length])?,
-                _ => eyre::bail!("Unsupported USN record version {major_version}"),
+                _ => {
+                    return Err(eyre::eyre!(
+                        "Unsupported USN record version {major_version}"
+                    ));
+                }
             };
             if window.contains(&event.usn) {
                 events.push(event);

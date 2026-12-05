@@ -1,5 +1,4 @@
 use crate::windows_utils::module::get_current_module;
-use eyre::bail;
 use tracing::debug;
 use tracing::instrument;
 use windows::Win32::Foundation::HINSTANCE;
@@ -20,6 +19,8 @@ pub fn get_icon_from_current_module(
             debug!("Successfully loaded embedded icon from current module");
             Ok(icon)
         }
-        Err(e) => bail!("Failed to load embedded icon from current module: {}", e),
+        Err(e) => Err(eyre::eyre!(
+            "Failed to load embedded icon from current module: {e}"
+        )),
     }
 }

@@ -103,6 +103,11 @@ pub fn main() -> eyre::Result<()> {
     .run()
     .unwrap();
 
+    let _stop_after_duration_thread = cli
+        .global_args
+        .stop_after
+        .start_stop_after_duration_thread(cancellation_token.clone())?;
+
     if let Some(pid) = cli.global_args.console_pid {
         console_attach(pid)?;
     }

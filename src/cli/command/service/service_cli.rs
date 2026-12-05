@@ -58,12 +58,12 @@ impl ServiceArgs {
         cancellation_scope: CancellationScope,
     ) -> eyre::Result<()> {
         match self.command {
-            ServiceCommand::Install(args) => args.invoke(console_pid),
-            ServiceCommand::Uninstall(args) => args.invoke(console_pid),
-            ServiceCommand::Start(args) => args.invoke(),
-            ServiceCommand::Stop(args) => args.invoke(console_pid),
-            ServiceCommand::Status(args) => args.invoke(),
-            ServiceCommand::IsRunning(args) => args.invoke(),
+            ServiceCommand::Install(args) => args.invoke(console_pid, &cancellation_scope),
+            ServiceCommand::Uninstall(args) => args.invoke(console_pid, &cancellation_scope),
+            ServiceCommand::Start(args) => args.invoke(&cancellation_scope),
+            ServiceCommand::Stop(args) => args.invoke(console_pid, &cancellation_scope),
+            ServiceCommand::Status(args) => args.invoke(&cancellation_scope),
+            ServiceCommand::IsRunning(args) => args.invoke(&cancellation_scope),
             ServiceCommand::Logs(args) => args.invoke(),
             ServiceCommand::Run(args) => args.invoke(console_pid, cancellation_scope),
             ServiceCommand::WatchUsn(args) => args.invoke(console_pid, &cancellation_scope),

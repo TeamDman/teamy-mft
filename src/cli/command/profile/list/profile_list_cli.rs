@@ -6,6 +6,9 @@ use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
 use std::collections::BTreeMap;
+use std::io::Write;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug, Default)]
 pub struct ProfileListArgs {
@@ -19,7 +22,8 @@ impl ProfileListArgs {
     ///
     /// Returns an error if the machine cache is unavailable, drive letters cannot be resolved,
     /// or discovered rule files cannot be parsed.
-    pub fn invoke(self) -> eyre::Result<()> {
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<()> {
+        cancellation_scope.bail_if_cancelled()?;
         let sync_dir = MachineConfig::load()?.sync_dir;
         let drive_letters = self.drive_letter_pattern.into_drive_letters()?;
         let files =
@@ -39,12 +43,15 @@ impl ProfileListArgs {
                 .push(file.path);
         }
 
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
         for (profile, paths) in paths_by_profile {
-            println!("profile={profile}");
+            writeln!(writer, "profile={profile}")?;
             for path in paths {
-                println!("path={}", path.display());
+                writeln!(writer, "path={}", path.display())?;
             }
         }
+        writer.flush()?;
 
         Ok(())
     }

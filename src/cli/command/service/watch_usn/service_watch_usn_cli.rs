@@ -9,7 +9,9 @@ use crate::windows_utils::storage::DriveLetterPattern;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
+use std::io::Write;
 use std::time::Duration;
+use teamy_cancellation::CancellableWriter;
 use teamy_cancellation::CancellationScope;
 use tracing::debug;
 use tracing::info;
@@ -49,15 +51,19 @@ impl ServiceWatchUsnArgs {
         let poll_interval = Duration::from_millis(self.poll_ms.unwrap_or(500).max(50));
         let mut states = Vec::new();
 
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, cancel);
         for drive_letter in drive_letters {
             let paths = DriveArtifactInfo::new(&config.sync_dir, drive_letter);
             let state = LiveDriveState::load(&config.sync_dir, paths, cancel)?;
-            println!("usn-watch-drive-ready={drive_letter}");
-            println!(
+            writeln!(writer, "usn-watch-drive-ready={drive_letter}")?;
+            writeln!(
+                writer,
                 "usn-watch-drive-start-usn-{}={}",
                 drive_letter,
                 state.current_next_usn()
-            );
+            )?;
+            writer.flush()?;
             states.push(state);
         }
 
@@ -68,9 +74,10 @@ impl ServiceWatchUsnArgs {
             "Watching USN journal topology events"
         );
         warn!("USN watch starts at the current journal tail and observes new topology events only");
-        println!("usn-watch-drive-count={}", states.len());
-        println!("usn-watch-scope-count={}", scopes.len());
-        println!("usn-watch-poll-ms={}", poll_interval.as_millis());
+        writeln!(writer, "usn-watch-drive-count={}", states.len())?;
+        writeln!(writer, "usn-watch-scope-count={}", scopes.len())?;
+        writeln!(writer, "usn-watch-poll-ms={}", poll_interval.as_millis())?;
+        writer.flush()?;
 
         while !cancel.is_cancelled() {
             for state in &mut states {
@@ -87,7 +94,7 @@ impl ServiceWatchUsnArgs {
                         );
                         continue;
                     }
-                    log_observed_event(&event);
+                    log_observed_event(&mut writer, &event)?;
                 }
             }
             std::thread::sleep(poll_interval);
@@ -107,7 +114,10 @@ fn event_matches_scopes(event: &ObservedUsnEvent, scopes: &[QueryScope]) -> bool
             .any(|path| scopes.iter().any(|scope| scope.matches_path(path)))
 }
 
-fn log_observed_event(event: &ObservedUsnEvent) {
+fn log_observed_event<W: Write + ?Sized>(
+    writer: &mut W,
+    event: &ObservedUsnEvent,
+) -> std::io::Result<()> {
     let reasons = event.reason_names.join("|");
     let projected_paths = event
         .projected_paths
@@ -127,15 +137,16 @@ fn log_observed_event(event: &ObservedUsnEvent) {
         projected_paths = %projected_paths,
         "Observed USN topology event"
     );
-    println!("usn-event-drive={}", event.drive_letter);
-    println!("usn-event-usn={}", event.usn);
-    println!("usn-event-frn={}", event.frn);
-    println!("usn-event-parent-frn={}", event.parent_frn);
-    println!("usn-event-reason={reasons}");
-    println!("usn-event-reason-mask=0x{:08x}", event.reason);
-    println!("usn-event-is-directory={}", event.is_directory);
-    println!("usn-event-name={}", event.name);
+    writeln!(writer, "usn-event-drive={}", event.drive_letter)?;
+    writeln!(writer, "usn-event-usn={}", event.usn)?;
+    writeln!(writer, "usn-event-frn={}", event.frn)?;
+    writeln!(writer, "usn-event-parent-frn={}", event.parent_frn)?;
+    writeln!(writer, "usn-event-reason={reasons}")?;
+    writeln!(writer, "usn-event-reason-mask=0x{:08x}", event.reason)?;
+    writeln!(writer, "usn-event-is-directory={}", event.is_directory)?;
+    writeln!(writer, "usn-event-name={}", event.name)?;
     for path in &event.projected_paths {
-        println!("usn-event-path={}", path.display());
+        writeln!(writer, "usn-event-path={}", path.display())?;
     }
+    writer.flush()
 }

@@ -9,6 +9,9 @@ use arbitrary::Arbitrary;
 use eyre::WrapErr;
 use facet::Facet;
 use figue::{self as args};
+use std::io::Write;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 use tracing::info;
 use tracing::warn;
 
@@ -23,7 +26,12 @@ impl ServiceStopArgs {
     /// # Errors
     ///
     /// Returns an error if the service cannot be stopped.
-    pub fn invoke(self, console_pid: Option<u32>) -> eyre::Result<()> {
+    pub fn invoke(
+        self,
+        console_pid: Option<u32>,
+        cancellation_scope: &CancellationScope,
+    ) -> eyre::Result<()> {
+        cancellation_scope.bail_if_cancelled()?;
         let config = MachineConfig::load_for_client()?;
         let service_name = if config.service_name.is_empty() {
             DEFAULT_SERVICE_NAME
@@ -70,7 +78,10 @@ impl ServiceStopArgs {
             service_name,
             was_running, "Machine daemon is now no longer running"
         );
-        println!("Stopped {service_name}");
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
+        writeln!(writer, "Stopped {service_name}")?;
+        writer.flush()?;
         Ok(())
     }
 }

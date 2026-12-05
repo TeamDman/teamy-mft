@@ -32,10 +32,12 @@ mod tests {
             .unwrap();
         assert_eq!(method.id, vox_types::MethodId(6_665_204_681_412_186_470));
         let plan = vox_types::SchemaSendTracker::plan_for_method_args(method).unwrap();
-        println!(
-            "query_stream method_id={:?}, schema payload={} bytes",
-            method.id,
-            plan.to_payload().0.len()
+        let method_payload_len = plan.to_payload().0.len();
+        assert!(method_payload_len > 0);
+        tracing::info!(
+            method_id = ?method.id,
+            schema_payload_bytes = method_payload_len,
+            "Validated query_stream method schema"
         );
         for (name, shape) in [
             ("QueryPlan", QueryPlan::SHAPE),
@@ -46,7 +48,13 @@ mod tests {
             ),
         ] {
             let plan = vox_types::SchemaSendTracker::plan_for_shape(shape).unwrap();
-            println!("{name}: schema OK ({} bytes)", plan.to_payload().0.len());
+            let payload_len = plan.to_payload().0.len();
+            assert!(payload_len > 0, "{name} schema payload should not be empty");
+            tracing::info!(
+                name,
+                schema_payload_bytes = payload_len,
+                "Validated shape schema"
+            );
         }
     }
 
@@ -59,11 +67,11 @@ mod tests {
             UsnJournalRequest::SHAPE,
             UsnJournalStatus::SHAPE,
         ] {
-            assert!(
-                !vox_types::SchemaSendTracker::plan_for_shape(shape)?
+            assert_ne!(
+                vox_types::SchemaSendTracker::plan_for_shape(shape)?
                     .to_payload()
-                    .0
-                    .is_empty()
+                    .0,
+                Vec::new()
             );
         }
 
@@ -91,18 +99,24 @@ mod tests {
     }
 
     impl MachineDaemonRpc for Service {
-        async fn ping(&self, _: vox::Tx<DaemonLogWireEvent>) -> Result<PingResponse, MachineError> {
-            unreachable!()
+        fn ping(
+            &self,
+            _: vox::Tx<DaemonLogWireEvent>,
+        ) -> impl std::future::Future<Output = Result<PingResponse, MachineError>> {
+            std::future::poll_fn(|_| unreachable!())
         }
-        async fn shutdown(&self, _: vox::Tx<DaemonLogWireEvent>) -> Result<(), MachineError> {
-            unreachable!()
+        fn shutdown(
+            &self,
+            _: vox::Tx<DaemonLogWireEvent>,
+        ) -> impl std::future::Future<Output = Result<(), MachineError>> {
+            std::future::poll_fn(|_| unreachable!())
         }
-        async fn query(
+        fn query(
             &self,
             _: QueryPlan,
             _: vox::Tx<DaemonLogWireEvent>,
-        ) -> Result<QueryResponse, MachineError> {
-            unreachable!()
+        ) -> impl std::future::Future<Output = Result<QueryResponse, MachineError>> {
+            std::future::poll_fn(|_| unreachable!())
         }
         async fn sync(
             &self,
@@ -115,12 +129,12 @@ mod tests {
             logs.close(Vec::new().into()).await.unwrap();
             Ok(())
         }
-        async fn status(
+        fn status(
             &self,
             _: StatusRequest,
             _: vox::Tx<DaemonLogWireEvent>,
-        ) -> Result<StatusResponse, MachineError> {
-            unreachable!()
+        ) -> impl std::future::Future<Output = Result<StatusResponse, MachineError>> {
+            std::future::poll_fn(|_| unreachable!())
         }
         async fn query_usn_journal(
             &self,
@@ -140,13 +154,13 @@ mod tests {
                 inactive_reason: None,
             })
         }
-        async fn stream_logs(
+        fn stream_logs(
             &self,
             _: LogStreamRequest,
             _: vox::Tx<DaemonLogWireEvent>,
             _: vox::Rx<u8>,
-        ) -> Result<(), MachineError> {
-            unreachable!()
+        ) -> impl std::future::Future<Output = Result<(), MachineError>> {
+            std::future::poll_fn(|_| unreachable!())
         }
 
         async fn query_stream(
@@ -255,12 +269,12 @@ mod tests {
                 .iter()
                 .find(|method| method.method_name == "sync")
                 .unwrap();
-            assert!(
-                !vox_types::SchemaSendTracker::plan_for_method_args(method)
+            assert_ne!(
+                vox_types::SchemaSendTracker::plan_for_method_args(method)
                     .unwrap()
                     .to_payload()
-                    .0
-                    .is_empty()
+                    .0,
+                Vec::new()
             );
             for parallel in [0, 3] {
                 let (client_link, server_link) = vox::memory_link_pair(16);

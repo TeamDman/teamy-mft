@@ -20,9 +20,7 @@ pub fn is_elevated() -> bool {
         if unsafe { OpenProcessToken(current_process, TOKEN_QUERY, token_handle.deref_mut()) }
             .is_err()
         {
-            eprintln!("Failed to open process token. Error: {:?}", unsafe {
-                GetLastError()
-            });
+            tracing::warn!(error = ?unsafe { GetLastError() }, "Failed to open process token");
             return false;
         }
 
@@ -43,9 +41,7 @@ pub fn is_elevated() -> bool {
         if ok {
             elevation.TokenIsElevated != 0
         } else {
-            eprintln!("Failed to get token information. Error: {:?}", unsafe {
-                GetLastError()
-            });
+            tracing::warn!(error = ?unsafe { GetLastError() }, "Failed to get token information");
             false
         }
     })

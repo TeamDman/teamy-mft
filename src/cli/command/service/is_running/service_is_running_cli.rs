@@ -1,6 +1,9 @@
 use crate::machine::MachineConfig;
 use arbitrary::Arbitrary;
 use facet::Facet;
+use std::io::Write;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 use tracing::debug;
 use tracing::info;
 use tracing::warn;
@@ -12,7 +15,8 @@ impl ServiceIsRunningArgs {
     /// # Errors
     ///
     /// This command exits with status 1 when the daemon is not running or cannot be queried.
-    pub fn invoke(self) -> eyre::Result<()> {
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<()> {
+        cancellation_scope.bail_if_cancelled()?;
         let is_running = MachineConfig::load_if_present()
             .ok()
             .flatten()
@@ -33,7 +37,10 @@ impl ServiceIsRunningArgs {
             warn!(is_running, "daemon status");
         }
         if is_running {
-            println!("Daemon is running.");
+            let mut stdout = std::io::stdout().lock();
+            let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
+            writeln!(writer, "Daemon is running.")?;
+            writer.flush()?;
         } else {
             std::process::exit(1);
         }

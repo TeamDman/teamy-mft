@@ -68,7 +68,7 @@ fn wildcard_query_with_all_indexes_missing_warns_and_returns_no_rows() -> eyre::
             vec![DriveLetter::L, DriveLetter::M],
         )
     })?;
-    assert!(rows.is_empty());
+    assert_eq!(rows, Vec::<String>::new());
     assert_eq!(warnings.load(std::sync::atomic::Ordering::Relaxed), 2);
     Ok(())
 }

@@ -2,7 +2,7 @@ use crate::windows_utils::console::console_detach;
 use crate::windows_utils::console::enable_ansi_support;
 use crate::windows_utils::console::rebind_std_handles_to_console;
 use eyre::Context;
-use tracing::Level;
+use tracing::debug;
 use tracing::info;
 use tracing::warn;
 use windows::Win32::System::Console::*;
@@ -12,10 +12,7 @@ use windows::Win32::System::Console::*;
 ///
 /// See also: [`ATTACH_PARENT_PROCESS`]
 pub fn console_attach(pid: u32) -> eyre::Result<()> {
-    let debug_logs_enabled = tracing::event_enabled!(Level::DEBUG);
-    if debug_logs_enabled {
-        eprintln!("Reusing console with PID: {pid}");
-    }
+    debug!("Reusing console with PID: {pid}");
 
     let _ = console_detach();
 

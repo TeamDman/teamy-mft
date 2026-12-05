@@ -356,7 +356,7 @@ mod streaming_tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("Short physical read"));
-        assert!(output.into_inner().is_empty());
+        assert_eq!(output.into_inner(), Vec::new());
         Ok(())
     }
 
@@ -527,7 +527,7 @@ mod streaming_tests {
         assert_eq!(count, 64);
         assert_eq!(bytes, 4 * 1024 * 1024);
         let error = PhysicalReader::try_new(&path, plan, 2.into())?
-            .read_each(|_| eyre::bail!("injected writer failure"));
+            .read_each(|_| Err(eyre::eyre!("injected writer failure")));
         assert!(
             error
                 .unwrap_err()
@@ -624,9 +624,11 @@ mod streaming_tests {
         assert_eq!(count, 64);
         assert_eq!(total, 64 * 1024 * 1024);
         std::thread::sleep(std::time::Duration::from_millis(250));
-        println!(
-            "streaming bytes=67108864 io_depth=2 elapsed_ms={} (includes 250 ms monitoring hold)",
-            start.elapsed().as_millis()
+        tracing::info!(
+            bytes = 67_108_864_u64,
+            io_depth = 2_u32,
+            elapsed_ms = start.elapsed().as_millis(),
+            "Completed streaming benchmark (includes 250 ms monitoring hold)"
         );
         Ok(())
     }

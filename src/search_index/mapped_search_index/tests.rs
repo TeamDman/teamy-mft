@@ -189,7 +189,7 @@ fn opening_legacy_v1_indexes_prompts_a_sync_rebuild() -> eyre::Result<()> {
     bytes.push(0);
     bytes.extend_from_slice(path);
 
-    assert!(!bytes.is_empty());
+    assert_ne!(bytes, Vec::new());
     fs::write(&index_path, bytes)?;
 
     let error = MappedSearchIndex::open(&index_path).expect_err("legacy index should be rejected");

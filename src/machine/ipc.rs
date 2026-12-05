@@ -119,7 +119,7 @@ pub(super) async fn sync_with_client(
     tokio::select! {
         biased;
         response = &mut sync => response,
-        _ = cancel.cancelled() => {
+        () = cancel.cancelled() => {
             tokio::select! {
                 response = &mut sync => return response,
                 sent = cancel_tx.send(1) => {

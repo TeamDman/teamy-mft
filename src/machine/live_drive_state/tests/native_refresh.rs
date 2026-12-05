@@ -33,11 +33,11 @@ fn live_refresh_observes_new_file_after_base_sync() -> eyre::Result<()> {
             show_filtered: true,
             ..QueryPlan::new(needle.clone())
         };
-        assert!(
+        assert_eq!(
             state
                 .query(&base_request, &cancel)
-                .map_err(|error| eyre::eyre!(error.message.clone()))?
-                .is_empty()
+                .map_err(|error| eyre::eyre!(error.message.clone()))?,
+            Vec::new()
         );
 
         std::fs::write(&created_path, b"hello from live refresh")?;

@@ -4,6 +4,9 @@ use arbitrary::Arbitrary;
 use eyre::ensure;
 use facet::Facet;
 use figue::{self as args};
+use std::io::Write;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 use tracing::info;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug, Default)]
@@ -30,7 +33,12 @@ impl InstallArgs {
     ///
     /// Returns an error if the daemon mode selection is invalid, machine config setup fails,
     /// or service installation fails when `--daemon` is requested.
-    pub fn invoke(self, console_pid: Option<u32>) -> eyre::Result<()> {
+    pub fn invoke(
+        self,
+        console_pid: Option<u32>,
+        cancellation_scope: &CancellationScope,
+    ) -> eyre::Result<()> {
+        cancellation_scope.bail_if_cancelled()?;
         ensure!(
             !(self.daemon && self.no_daemon),
             "`--daemon` and `--no-daemon` cannot be used together"
@@ -47,19 +55,29 @@ impl InstallArgs {
                 &config,
                 self.force,
                 console_pid,
+                cancellation_scope,
             );
         }
 
         info!("Configured machine cache at {}", config.sync_dir.display());
-        println!("Configured machine cache at {}", config.sync_dir.display());
-        println!(
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
+        writeln!(
+            writer,
+            "Configured machine cache at {}",
+            config.sync_dir.display()
+        )?;
+        writeln!(
+            writer,
             "Run `{}` to publish initial machine-managed snapshots.",
             RecoveryCommand::RebuildSearchIndex(DriveLetterPattern::default()).render()?
-        );
-        println!(
+        )?;
+        writeln!(
+            writer,
             "Run `{}` to install the machine daemon service.",
             RecoveryCommand::InstallDaemon.render()?
-        );
+        )?;
+        writer.flush()?;
         Ok(())
     }
 }

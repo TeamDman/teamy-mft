@@ -16,7 +16,9 @@
 //! Requires a synced MFT index. Run `teamy-mft sync` first if needed.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
+use teamy_cancellation::CancellableWriter;
 use teamy_mft::cancellation::install_ctrlc_handler;
 use teamy_mft::cli::command::query::QueryArgs;
 use teamy_mft::cli::global_args::GlobalArgs;
@@ -92,18 +94,21 @@ fn main() -> eyre::Result<()> {
             *counts.entry(normalized_extension).or_default() += count;
         }
 
-        println!("scope: {}", scope.display());
-        println!("files: {total_files}");
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, &cancellation_token);
+        writeln!(writer, "scope: {}", scope.display())?;
+        writeln!(writer, "files: {total_files}")?;
         for (extension, count) in counts {
             if extension == NO_EXTENSION {
-                println!("{extension}\t{count}");
+                writeln!(writer, "{extension}\t{count}")?;
             } else {
-                println!(".{extension}\t{count}");
+                writeln!(writer, ".{extension}\t{count}")?;
             }
         }
 
         let elapsed = start.elapsed();
-        println!("elapsed: {elapsed:.2?}");
+        writeln!(writer, "elapsed: {elapsed:.2?}")?;
+        writer.flush()?;
         Ok(())
     })
 }

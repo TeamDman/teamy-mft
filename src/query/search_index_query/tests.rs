@@ -159,7 +159,11 @@ fn visitor_errors_do_not_claim_an_existing_index_is_missing() -> eyre::Result<()
             &[],
             false,
             false,
-            |_| eyre::bail!("rules visitor failed: no enclosing git root was found"),
+            |_| {
+                Err(eyre::eyre!(
+                    "rules visitor failed: no enclosing git root was found"
+                ))
+            },
         )
         .expect_err("visitor errors must propagate from valid indexes");
         let report = format!("{error:#}");

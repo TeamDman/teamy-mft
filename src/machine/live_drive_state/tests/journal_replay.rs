@@ -157,12 +157,11 @@ fn incremental_directory_rename_and_hard_links_match_full_projection_and_survive
             .collect::<BTreeMap<_, _>>();
         assert_eq!(actual, expected);
         let before_replay = state.current_graph.clone();
-        assert!(
-            state
-                .apply_batch(batch, &scope, |_| unreachable!(
-                    "replayed events need no reconciliation"
-                ))?
-                .is_empty()
+        assert_eq!(
+            state.apply_batch(batch, &scope, |_| unreachable!(
+                "replayed events need no reconciliation"
+            ))?,
+            Vec::new()
         );
         assert_eq!(state.current_graph, before_replay);
         state.flush_published(&scope)?;
@@ -223,7 +222,7 @@ fn failed_batch_rolls_back_graph_paths_cache_and_applied_cursor() -> eyre::Resul
                     )],
                 },
                 &scope,
-                |_| eyre::bail!("native read failed"),
+                |_| Err(eyre::eyre!("native read failed")),
             )
             .unwrap_err();
         assert_eq!(state.current_graph, graph);

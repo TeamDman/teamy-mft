@@ -6,6 +6,7 @@ use facet::Facet;
 use figue::{self as args};
 use std::path::Path;
 use std::path::PathBuf;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug)]
 pub struct ProtectionArgs {
@@ -35,11 +36,15 @@ impl ProtectionArgs {
     /// # Errors
     ///
     /// Returns an error if the selected protection subcommand fails.
-    pub fn invoke(self, console_pid: Option<u32>) -> eyre::Result<()> {
+    pub fn invoke(
+        self,
+        console_pid: Option<u32>,
+        cancellation_scope: &CancellationScope,
+    ) -> eyre::Result<()> {
         match self.command {
-            ProtectionCommand::Enable(args) => args.invoke(console_pid),
-            ProtectionCommand::Disable(args) => args.invoke(console_pid),
-            ProtectionCommand::Status(args) => args.invoke(),
+            ProtectionCommand::Enable(args) => args.invoke(console_pid, cancellation_scope),
+            ProtectionCommand::Disable(args) => args.invoke(console_pid, cancellation_scope),
+            ProtectionCommand::Status(args) => args.invoke(cancellation_scope),
         }
     }
 }

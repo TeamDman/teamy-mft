@@ -414,7 +414,7 @@ fn wait_for_running(service_name: &str, timeout: std::time::Duration) -> eyre::R
         match query_service_state(service_name)? {
             WindowsServiceState::Running => return Ok(()),
             WindowsServiceState::Missing => {
-                eyre::bail!("Service {} disappeared while starting", service_name)
+                eyre::bail!("Service {} disappeared while starting", service_name);
             }
             _ => std::thread::sleep(std::time::Duration::from_millis(150)),
         }
@@ -422,7 +422,7 @@ fn wait_for_running(service_name: &str, timeout: std::time::Duration) -> eyre::R
     eyre::bail!(
         "Timed out waiting for {} to enter running state",
         service_name
-    )
+    );
 }
 
 /// # Errors
@@ -441,7 +441,7 @@ pub fn wait_for_stopped(service_name: &str, timeout: std::time::Duration) -> eyr
         }
     }
 
-    eyre::bail!("Timed out waiting for {} to stop", service_name)
+    eyre::bail!("Timed out waiting for {} to stop", service_name);
 }
 
 fn wait_for_missing(service_name: &str, timeout: std::time::Duration) -> eyre::Result<()> {
@@ -459,7 +459,7 @@ fn wait_for_missing(service_name: &str, timeout: std::time::Duration) -> eyre::R
     eyre::bail!(
         "Timed out waiting for {} to be deleted from the service manager",
         service_name
-    )
+    );
 }
 
 struct LocalFreeSecurityDescriptor(PSECURITY_DESCRIPTOR);

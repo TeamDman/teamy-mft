@@ -716,7 +716,7 @@ fn win32_result(error: WIN32_ERROR, operation: &'static str) -> eyre::Result<()>
     if error.0 == 0 {
         Ok(())
     } else {
-        eyre::bail!("{operation} failed with Win32 error {}", error.0)
+        eyre::bail!("{operation} failed with Win32 error {}", error.0);
     }
 }
 
@@ -739,29 +739,51 @@ pub fn warn_if_path_protection_disabled(path: &Path, status: &PathProtectionStat
     );
 }
 
-pub fn print_path_protection_status(status: &PathProtectionStatus) {
-    println!("machine-protection-enabled={}", status.protection_enabled());
-    println!("machine-protection-path-exists={}", status.path_exists);
-    println!(
+/// Write the flat machine-readable protection status lines to `writer`.
+///
+/// # Errors
+///
+/// Returns an error if writing to `writer` fails.
+pub fn write_path_protection_status<W: std::io::Write + ?Sized>(
+    writer: &mut W,
+    status: &PathProtectionStatus,
+) -> std::io::Result<()> {
+    writeln!(
+        writer,
+        "machine-protection-enabled={}",
+        status.protection_enabled()
+    )?;
+    writeln!(
+        writer,
+        "machine-protection-path-exists={}",
+        status.path_exists
+    )?;
+    writeln!(
+        writer,
         "machine-protection-owner-grant-present={}",
         status.owner_sid_grant_present
-    );
-    println!(
+    )?;
+    writeln!(
+        writer,
         "machine-protection-system-grant-present={}",
         status.system_grant_present
-    );
-    println!(
+    )?;
+    writeln!(
+        writer,
         "machine-protection-administrators-grant-present={}",
         status.administrators_grant_present
-    );
-    println!(
+    )?;
+    writeln!(
+        writer,
         "machine-protection-broad-read-grant-present={}",
         status.broad_read_grant_present
-    );
-    println!(
+    )?;
+    writeln!(
+        writer,
         "machine-protection-inheritance-disabled={}",
         status.inheritance_disabled
-    );
+    )?;
+    Ok(())
 }
 
 #[derive(Debug)]

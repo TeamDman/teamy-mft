@@ -36,7 +36,7 @@ impl IndexStateIdentity {
         match bytes[STATE_KIND_OFFSET] {
             0 => Ok(Self::Base(generation)),
             1 => Ok(Self::Overlay(generation)),
-            kind => eyre::bail!("Unknown persisted index state kind {kind}"),
+            kind => Err(eyre::eyre!("Unknown persisted index state kind {kind}")),
         }
     }
 }

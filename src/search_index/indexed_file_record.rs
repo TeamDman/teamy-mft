@@ -204,8 +204,10 @@ impl IndexedFileRecord {
                     "Truncated FILE_NAME text"
                 );
                 let utf16 = value[0x42..0x42 + name_length * 2]
-                    .chunks_exact(2)
-                    .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|unit| u16::from_le_bytes(*unit))
                     .collect::<Vec<_>>();
                 names.push((
                     u64::from_le_bytes(value[..8].try_into()?),

@@ -42,7 +42,7 @@ fn live_query_cancelled_before_index_query_returns_no_rows() -> eyre::Result<()>
             .query(&QueryPlan::new("alpha"), &cancel)
             .map_err(|error| eyre::eyre!(error.message))?;
 
-        assert!(rows.is_empty());
+        assert_eq!(rows, Vec::new());
         assert!(state.overlay_index_bytes_cache.is_none());
         Ok(())
     })

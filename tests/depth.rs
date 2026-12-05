@@ -1,8 +1,10 @@
+use std::io::Write;
 use std::path::PathBuf;
 
 #[test]
 #[ignore = "manual check for problems with deep folder structures"]
 fn create_deep_folders() {
+    let mut stdout = std::io::stdout().lock();
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.push("target");
 
@@ -17,7 +19,7 @@ fn create_deep_folders() {
     loop {
         // Check if we've reached maximum depth
         if depth >= max_depth {
-            println!("Reached maximum depth limit: {max_depth}");
+            let _ = writeln!(stdout, "Reached maximum depth limit: {max_depth}");
             break;
         }
 
@@ -33,16 +35,17 @@ fn create_deep_folders() {
 
         // Check if we've reached maximum path length
         if path.to_string_lossy().len() >= max_length {
-            println!("Reached maximum path length limit: {max_length}");
+            let _ = writeln!(stdout, "Reached maximum path length limit: {max_length}");
             path.pop(); // Remove the last component since we didn't create it
             break;
         }
 
-        println!("Attempting to create: {}", path.to_string_lossy());
+        let _ = writeln!(stdout, "Attempting to create: {}", path.to_string_lossy());
         match std::fs::create_dir_all(&path) {
             Ok(()) => {
                 depth += 1;
-                println!(
+                let _ = writeln!(
+                    stdout,
                     "Created depth {}: {} (path length: {})",
                     depth,
                     dir_name,
@@ -50,18 +53,23 @@ fn create_deep_folders() {
                 );
             }
             Err(e) => {
-                println!(
+                let _ = writeln!(
+                    stdout,
                     "Failed at depth {}: {} (path length: {})",
                     depth,
                     dir_name,
                     path.to_string_lossy().len()
                 );
-                println!("Error: {e}");
+                let _ = writeln!(stdout, "Error: {e}");
                 break;
             }
         }
     }
 
-    println!("Maximum depth reached: {depth}");
-    println!("Final path length: {}", path.to_string_lossy().len());
+    let _ = writeln!(stdout, "Maximum depth reached: {depth}");
+    let _ = writeln!(
+        stdout,
+        "Final path length: {}",
+        path.to_string_lossy().len()
+    );
 }

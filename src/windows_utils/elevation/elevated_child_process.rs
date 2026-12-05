@@ -21,7 +21,11 @@ impl ElevatedChildProcess {
                 return Err(windows::core::Error::from_thread())
                     .wrap_err("Failed waiting for elevated process");
             }
-            status => eyre::bail!("Unexpected elevated process wait status: {status:?}"),
+            status => {
+                return Err(eyre::eyre!(
+                    "Unexpected elevated process wait status: {status:?}"
+                ));
+            }
         }
         let mut code = 0u32;
         // SAFETY: The owned handle is still open and code is a valid output pointer.

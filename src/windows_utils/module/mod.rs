@@ -19,7 +19,8 @@ mod test {
     #[test]
     fn it_works() -> eyre::Result<()> {
         let module = super::get_current_module()?;
-        println!("Current module handle: {:?}", module);
+        tracing::debug!(?module, "Current module handle");
+        assert!(!module.0.is_null());
         Ok(())
     }
 }

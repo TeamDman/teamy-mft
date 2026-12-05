@@ -11,7 +11,7 @@ impl TryFrom<u16> for SearchIndexFlags {
     fn try_from(value: u16) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(Self::Reserved),
-            _ => eyre::bail!("Unsupported search index flags: {value:#06x}"),
+            _ => Err(eyre::eyre!("Unsupported search index flags: {value:#06x}")),
         }
     }
 }

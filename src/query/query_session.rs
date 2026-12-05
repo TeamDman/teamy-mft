@@ -58,6 +58,15 @@ impl QuerySession {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn local_in_sync_dir(sync_dir: PathBuf) -> Self {
+        Self {
+            backend: QuerySessionBackend::Local,
+            sync_dir,
+            published_index_cache: HashMap::new(),
+        }
+    }
+
     /// # Errors
     ///
     /// Returns an error if the local sync directory cannot be loaded from

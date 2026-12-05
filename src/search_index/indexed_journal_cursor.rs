@@ -47,7 +47,9 @@ impl IndexedJournalCursor {
                     next_usn: u64::from_le_bytes(fields[journal_end..].try_into()?),
                 }))
             }
-            flag => eyre::bail!("Invalid persisted journal presence flag {flag}"),
+            flag => Err(eyre::eyre!(
+                "Invalid persisted journal presence flag {flag}"
+            )),
         }
     }
 }

@@ -66,5 +66,5 @@ fn drive_patterns_keep_required_and_optional_argument_semantics() {
         .get_silent();
     assert_eq!(actual.drives.0, "C");
     assert_eq!(actual.optional, None);
-    assert!(actual.repeated.is_empty());
+    assert_eq!(actual.repeated, Vec::new());
 }

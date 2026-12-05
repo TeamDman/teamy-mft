@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
+use teamy_cancellation::CancellationErrorExt;
 use teamy_cancellation::CancellationScope;
 use tracing::debug;
 use tracing::info_span;
@@ -36,6 +37,7 @@ struct LocalQueryVisitor {
 }
 
 struct DaemonQueryVisitor {
+    cancel: CancellationScope,
     rows_rx: vox::Rx<QueryResultRow>,
     cleanup: DaemonQueryCleanup,
 }
@@ -96,17 +98,26 @@ impl QueryRuntime {
 
     fn visit_daemon_rows_from_channel(
         mut rows_rx: vox::Rx<QueryResultRow>,
+        cancellation_scope: &CancellationScope,
         visit: &mut QueryRowVisitor<'_>,
     ) -> eyre::Result<ControlFlow<(), ()>> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            while let Some(row) = match rows_rx.recv().await {
-                Ok(Some(row)) => Some(row.get().clone()),
-                Ok(None) => None,
-                Err(error) => eyre::bail!("Failed receiving streamed query row: {error}"),
-            } {
+            while let Some(row) = cancellation_scope
+                .cancellable_scope(|_scope| async {
+                    match rows_rx.recv().await {
+                        Ok(Some(row)) => Ok(Some(row.get().clone())),
+                        Ok(None) => Ok(None),
+                        Err(error) => {
+                            Err(eyre::eyre!("Failed receiving streamed query row: {error}"))
+                        }
+                    }
+                })
+                .await?
+            {
+                cancellation_scope.bail_if_cancelled()?;
                 if visit(row)? == ControlFlow::Break(()) {
                     return eyre::Ok(ControlFlow::Break(()));
                 }
@@ -170,6 +181,7 @@ impl DaemonQueryVisitor {
                 )
         });
         Ok(Self {
+            cancel: request_cancel,
             rows_rx,
             cleanup: DaemonQueryCleanup {
                 response_join,
@@ -183,16 +195,25 @@ impl DaemonQueryVisitor {
 
     fn visit_rows(self, visit: &mut QueryRowVisitor<'_>) -> eyre::Result<()> {
         let _guard = info_span!("visit_daemon_rows").entered();
-        let visit_result = QueryRuntime::visit_daemon_rows_from_channel(self.rows_rx, visit);
+        let visit_result =
+            QueryRuntime::visit_daemon_rows_from_channel(self.rows_rx, &self.cancel, visit);
         let cleanup = self.cleanup;
-        if matches!(visit_result, Ok(ControlFlow::Break(()))) {
-            send_daemon_cancel(&cleanup.cancel_tx)?;
+        if !matches!(visit_result, Ok(ControlFlow::Continue(()))) {
+            let _ = send_daemon_cancel(&cleanup.cancel_tx);
         }
         let cleanup_result = cleanup.finish();
         match (visit_result, cleanup_result) {
             (Ok(_), Ok(())) => Ok(()),
+            (Err(error), Ok(())) if error.is_cancellation() => Err(error),
             (Err(error), Ok(())) => Err(error.wrap_err("visitor failed")),
             (Ok(_), Err(error)) => Err(error.wrap_err("cleanup failed")),
+            (Err(visit_error), Err(cleanup_error)) if visit_error.is_cancellation() => {
+                debug!(
+                    error = %cleanup_error,
+                    "Daemon query cleanup failed after cancellation"
+                );
+                Err(visit_error)
+            }
             (Err(visit_error), Err(cleanup_error)) => Err(visit_error
                 .wrap_err("visitor failed")
                 .wrap_err(format!("cleanup also failed: {cleanup_error}"))),

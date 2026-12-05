@@ -326,14 +326,12 @@ fn span_stack_for_event<S>(event: &Event<'_>, ctx: &Context<'_, S>) -> Vec<Daemo
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
-    ctx.event_scope(event)
-        .map(|scope| {
-            scope
-                .from_root()
-                .map(|span| daemon_log_span_from_metadata(span.metadata()))
-                .collect()
-        })
-        .unwrap_or_default()
+    ctx.event_scope(event).map_or_default(|scope| {
+        scope
+            .from_root()
+            .map(|span| daemon_log_span_from_metadata(span.metadata()))
+            .collect()
+    })
 }
 
 fn daemon_log_span_from_metadata(metadata: &Metadata<'_>) -> DaemonLogSpan {
@@ -758,7 +756,7 @@ pub fn spawn_stderr_log_drain(rx: vox::Rx<DaemonLogWireEvent>) -> DaemonLogDrain
         {
             Ok(runtime) => runtime,
             Err(error) => {
-                eprintln!("Failed building daemon log drain runtime: {error}");
+                tracing::error!(error = %error, "Failed building daemon log drain runtime");
                 return;
             }
         };
@@ -864,7 +862,7 @@ mod tests {
         let snapshot = hub.snapshot();
         let expected = CorrelationId::from_str("ffffffff-ffff-ffff-ffff-ffffffffffff")
             .expect("uuid should parse");
-        assert!(!snapshot.is_empty());
+        assert_ne!(snapshot, Vec::new());
         assert_eq!(
             snapshot
                 .last()

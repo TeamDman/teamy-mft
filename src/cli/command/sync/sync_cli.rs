@@ -12,6 +12,9 @@ use crate::windows_utils::elevation::ensure_elevated;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
+use std::io;
+use std::io::Write;
+use teamy_cancellation::CancellableWriter;
 use teamy_cancellation::CancellationScope;
 use tokio::runtime::Builder;
 
@@ -69,13 +72,20 @@ impl SyncArgs {
                 } else {
                     sync_path_into_published_overlay(&sync_dir, path)?
                 };
+                let mut stdout = io::stdout().lock();
+                let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
                 if plan.recursive {
-                    println!(
+                    writeln!(
+                        writer,
                         "Updated published overlay for drive {drive_letter} with subtree {path}"
-                    );
+                    )?;
                 } else {
-                    println!("Updated published overlay for drive {drive_letter} with path {path}");
+                    writeln!(
+                        writer,
+                        "Updated published overlay for drive {drive_letter} with path {path}"
+                    )?;
                 }
+                writer.flush()?;
             } else {
                 let drive_letters = plan.drive_letter_pattern.clone().into_drive_letters()?;
                 let request = SyncRequest {

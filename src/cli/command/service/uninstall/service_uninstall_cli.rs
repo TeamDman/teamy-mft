@@ -7,6 +7,9 @@ use crate::windows_utils::elevation::ensure_elevated;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
+use std::io::Write;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug, Default)]
 pub struct ServiceUninstallArgs {
@@ -19,7 +22,12 @@ impl ServiceUninstallArgs {
     /// # Errors
     ///
     /// Returns an error if elevation or service removal fails.
-    pub fn invoke(self, console_pid: Option<u32>) -> eyre::Result<()> {
+    pub fn invoke(
+        self,
+        console_pid: Option<u32>,
+        cancellation_scope: &CancellationScope,
+    ) -> eyre::Result<()> {
+        cancellation_scope.bail_if_cancelled()?;
         ensure_elevated(console_pid)?;
         let config = MachineConfig::load_if_present()?;
         let service_name = config.as_ref().map_or_else(
@@ -36,7 +44,10 @@ impl ServiceUninstallArgs {
             std::fs::remove_dir_all(machine_root_dir())?;
         }
 
-        println!("Uninstalled {service_name}");
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
+        writeln!(writer, "Uninstalled {service_name}")?;
+        writer.flush()?;
         Ok(())
     }
 }

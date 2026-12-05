@@ -258,7 +258,7 @@ mod tests {
                 &output,
                 &scope,
                 |writer| Ok(writer.write_all(b"replacement")?),
-                |_| eyre::bail!("injected flush failure"),
+                |_| Err(eyre::eyre!("injected flush failure")),
             )
         });
 

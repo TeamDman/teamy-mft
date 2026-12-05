@@ -101,7 +101,9 @@ impl MftRecord {
         // Raw disk sectors must carry the sequence marker. The cached-record
         // fixup helper also accepts restored tails, which could hide a torn write here.
         eyre::ensure!(
-            data.chunks_exact(512)
+            data.as_chunks::<512>()
+                .0
+                .iter()
                 .all(|sector| sector[510..512] == usa[..2]),
             "Invalid MFT sector fixup"
         );

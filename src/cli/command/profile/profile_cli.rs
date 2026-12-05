@@ -4,6 +4,7 @@ use crate::cli::command::profile::tutorial::ProfileTutorialArgs;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug)]
 pub struct ProfileArgs {
@@ -27,11 +28,11 @@ impl ProfileArgs {
     /// # Errors
     ///
     /// Returns an error if the selected profile subcommand fails.
-    pub fn invoke(self) -> eyre::Result<()> {
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<()> {
         match self.command {
-            ProfileCommand::List(args) => args.invoke(),
-            ProfileCommand::Reset(args) => args.invoke(),
-            ProfileCommand::Tutorial(args) => args.invoke(),
+            ProfileCommand::List(args) => args.invoke(cancellation_scope),
+            ProfileCommand::Reset(args) => args.invoke(cancellation_scope),
+            ProfileCommand::Tutorial(args) => args.invoke(cancellation_scope),
         }
     }
 }

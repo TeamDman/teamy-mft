@@ -108,7 +108,43 @@ impl ResultListPresentation {
 #[cfg(test)]
 mod tests {
     use super::ResultListPresentation;
+    use crate::cancellation::CancellationToken;
+    use std::cell::Cell;
+    use std::io;
     use std::io::Write;
+    use teamy_cancellation::CancellableWriter;
+    use teamy_cancellation::CancellationErrorExt;
+
+    struct CancelAfterFirstNewlineWriter {
+        bytes: Vec<u8>,
+        token: CancellationToken,
+        cancelled: bool,
+    }
+
+    impl CancelAfterFirstNewlineWriter {
+        fn new(token: CancellationToken) -> Self {
+            Self {
+                bytes: Vec::new(),
+                token,
+                cancelled: false,
+            }
+        }
+    }
+
+    impl Write for CancelAfterFirstNewlineWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(buf);
+            if !self.cancelled && buf.contains(&b'\n') {
+                self.cancelled = true;
+                self.token.request_cancel("ctrl+c mid output");
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn writes_one_result_per_line_when_columns_are_disabled() -> std::io::Result<()> {
@@ -150,5 +186,83 @@ mod tests {
 
         assert_eq!(String::from_utf8(output).unwrap(), "aa  cc\nbb  dd\n");
         Ok(())
+    }
+
+    #[test]
+    fn write_result_list_lines_stops_immediately_on_mid_write_cancellation() {
+        let rows = ["alpha", "beta", "gamma", "delta"];
+        let token = CancellationToken::new();
+        let mut inner = CancelAfterFirstNewlineWriter::new(token.clone());
+        let rendered_rows = Cell::new(0_usize);
+
+        let error = token
+            .with_scope(|scope| {
+                let mut writer = CancellableWriter::new(&mut inner, &scope);
+                ResultListPresentation {
+                    available_width: 80,
+                    column_gap: 2,
+                }
+                .write_result_list(
+                    &rows,
+                    &mut writer,
+                    false,
+                    |row| row.chars().count(),
+                    |row, writer| {
+                        rendered_rows.set(rendered_rows.get() + 1);
+                        write!(writer, "{row}")
+                    },
+                )
+                .map_err(eyre::Report::from)
+            })
+            .expect_err("mid-write cancellation must abort line rendering");
+
+        assert_eq!(
+            error
+                .as_cancellation()
+                .expect("error should expose typed cancellation")
+                .reason,
+            "ctrl+c mid output"
+        );
+        assert_eq!(String::from_utf8(inner.bytes).unwrap(), "alpha\n");
+        assert!(rendered_rows.get() < rows.len());
+    }
+
+    #[test]
+    fn write_result_list_columns_stops_immediately_on_mid_write_cancellation() {
+        let rows = ["aa", "bb", "cc", "dd", "ee", "ff"];
+        let token = CancellationToken::new();
+        let mut inner = CancelAfterFirstNewlineWriter::new(token.clone());
+        let rendered_rows = Cell::new(0_usize);
+
+        let error = token
+            .with_scope(|scope| {
+                let mut writer = CancellableWriter::new(&mut inner, &scope);
+                ResultListPresentation {
+                    available_width: 8,
+                    column_gap: 2,
+                }
+                .write_result_list(
+                    &rows,
+                    &mut writer,
+                    true,
+                    |row| row.chars().count(),
+                    |row, writer| {
+                        rendered_rows.set(rendered_rows.get() + 1);
+                        write!(writer, "{row}")
+                    },
+                )
+                .map_err(eyre::Report::from)
+            })
+            .expect_err("mid-write cancellation must abort column rendering");
+
+        assert_eq!(
+            error
+                .as_cancellation()
+                .expect("error should expose typed cancellation")
+                .reason,
+            "ctrl+c mid output"
+        );
+        assert_eq!(String::from_utf8(inner.bytes).unwrap(), "aa  dd\n");
+        assert!(rendered_rows.get() < rows.len());
     }
 }

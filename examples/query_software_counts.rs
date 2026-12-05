@@ -17,6 +17,8 @@
 //!
 //! Requires a synced MFT index. Run `teamy-mft sync` first if needed.
 
+use std::io::Write;
+use teamy_cancellation::CancellableWriter;
 use teamy_mft::cancellation::install_ctrlc_handler;
 use teamy_mft::query::ControlFlow;
 use teamy_mft::query::QueryNeedle;
@@ -35,7 +37,9 @@ fn main() -> eyre::Result<()> {
         // drive cache state warm in-process.
         let mut session = QuerySession::local()?;
 
-        println!("{:<20} count", "name");
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, &cancel);
+        writeln!(writer, "{:<20} count", "name")?;
         for segment in SOFTWARE_TERMINAL_SEGMENTS {
             let mut count = 0_usize;
             session.visit_rows(
@@ -47,8 +51,9 @@ fn main() -> eyre::Result<()> {
                 },
             )?;
             cancel.bail_if_cancelled()?;
-            println!("{segment:<20} {count}");
+            writeln!(writer, "{segment:<20} {count}")?;
         }
+        writer.flush()?;
 
         Ok(())
     })

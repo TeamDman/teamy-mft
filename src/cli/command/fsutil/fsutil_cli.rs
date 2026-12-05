@@ -2,6 +2,7 @@ use crate::cli::command::fsutil::usn::FsutilUsnArgs;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug)]
 pub struct FsutilArgs {
@@ -21,9 +22,13 @@ impl FsutilArgs {
     /// # Errors
     ///
     /// Returns an error if the selected fsutil-compatible subcommand fails.
-    pub fn invoke(self, console_pid: Option<u32>) -> eyre::Result<()> {
+    pub fn invoke(
+        self,
+        console_pid: Option<u32>,
+        cancellation_scope: &CancellationScope,
+    ) -> eyre::Result<()> {
         match self.command {
-            FsutilCommand::Usn(args) => args.invoke(console_pid),
+            FsutilCommand::Usn(args) => args.invoke(console_pid, cancellation_scope),
         }
     }
 }

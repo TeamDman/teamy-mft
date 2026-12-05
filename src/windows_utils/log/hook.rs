@@ -53,9 +53,10 @@ fn hook_io<T: Read + Send + 'static>(reader: BufReader<T>) {
 }
 fn hook_io_inner<T: Read + Send + 'static>(reader: BufReader<T>) -> eyre::Result<()> {
     let mut log_buffer = LOG_BUFFER.clone();
+    let mut stdout = std::io::stdout().lock();
     for line in reader.lines() {
         let line = line.wrap_err("Failed to read line from child stdout")?;
-        println!("{}", line);
+        writeln!(stdout, "{line}").wrap_err("Failed to write line to stdout")?;
         log_buffer
             .write_fmt(format_args!("{line}\n"))
             .wrap_err("Failed to write to log buffer")?;

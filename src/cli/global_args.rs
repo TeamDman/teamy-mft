@@ -1,6 +1,7 @@
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
+use teamy_cancellation::StopAfterArgs;
 
 #[derive(Facet, Default, Arbitrary, PartialEq, Debug)]
 #[facet(rename_all = "kebab-case")]
@@ -20,9 +21,10 @@ pub struct GlobalArgs {
     #[facet(args::named)]
     pub json: Option<String>,
 
-    /// Request graceful cancellation after the named tracing/Tracy span closes.
-    #[facet(rename = "stop-after", default, args::named)]
-    pub stop_after: Option<String>,
+    /// Request graceful cancellation from tracing/Tracy spans, log messages, or elapsed time.
+    #[facet(flatten, default)]
+    #[arbitrary(default)]
+    pub stop_after: StopAfterArgs,
 
     /// Console PID for console reuse (hidden)
     #[facet(args::named)]

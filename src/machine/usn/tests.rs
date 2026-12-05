@@ -88,7 +88,7 @@ fn bounded_journal_window_excludes_new_activity_and_caps_cursor() -> eyre::Resul
         );
         let empty = UsnReadBatch::from_buffer(&250_u64.to_le_bytes(), 80..100, &cancel)?;
         assert_eq!(empty.next_usn, 100);
-        assert!(empty.events.is_empty());
+        assert_eq!(empty.events, Vec::new());
         Ok(())
     })
 }
@@ -123,7 +123,7 @@ fn native_record_response_checks_ordinal_sequence_and_payload_bounds() -> eyre::
     let bytes = native_file_record_response(requested);
     let record = VolumeUsnJournalHandle::decode_file_record_output(requested, &bytes)?.unwrap();
     assert!(!record.is_directory);
-    assert!(record.links.is_empty());
+    assert_eq!(record.links, Vec::new());
     assert!(
         VolumeUsnJournalHandle::decode_file_record_output(
             requested,

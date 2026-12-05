@@ -273,7 +273,7 @@ fn publication_during_decode_keeps_captured_indexes_and_reloads_on_refresh() -> 
         let mut loaded = LiveDriveState::resume_from_indexes(cache.path(), indexes, &scope)?;
         assert_eq!(loaded.current_next_usn(), 101);
         assert_eq!(loaded.query(&QueryPlan::new("beta"), &scope)?.len(), 1);
-        assert!(loaded.query(&QueryPlan::new("gamma"), &scope)?.is_empty());
+        assert_eq!(loaded.query(&QueryPlan::new("gamma"), &scope)?, Vec::new());
         let durable = std::fs::read(&publisher.paths.overlay_index_path)?;
         let _error = loaded.flush_published(&scope).unwrap_err();
         assert_eq!(std::fs::read(&publisher.paths.overlay_index_path)?, durable);
@@ -331,17 +331,17 @@ fn external_base_replacement_refreshes_while_old_base_mapping_is_alive() -> eyre
         assert_eq!(loaded.generation, Uuid::from_u128(1));
         assert_eq!(loaded.current_next_usn(), 100);
         assert_eq!(loaded.query(&QueryPlan::new("alpha"), &scope)?.len(), 1);
-        assert!(loaded.query(&QueryPlan::new("gamma"), &scope)?.is_empty());
+        assert_eq!(loaded.query(&QueryPlan::new("gamma"), &scope)?, Vec::new());
         loaded.refresh_published_state(&scope)?;
         assert_eq!(loaded.generation, Uuid::from_u128(2));
         assert_eq!(loaded.current_next_usn(), 200);
         assert_eq!(loaded.snapshot_usn(), 200);
         assert_eq!(loaded.current_graph, graph);
-        assert!(
+        assert_eq!(
             loaded
                 .query(&QueryPlan::new("alpha"), &scope)
-                .map_err(|error| eyre::eyre!(error.message))?
-                .is_empty()
+                .map_err(|error| eyre::eyre!(error.message))?,
+            Vec::new()
         );
         let rows = loaded
             .query(&QueryPlan::new("gamma"), &scope)
@@ -400,11 +400,11 @@ fn stale_dirty_state_cannot_overwrite_new_external_publication() -> eyre::Result
         assert_eq!(stale.current_next_usn(), 102);
         assert!(!stale.published_dirty());
         assert_eq!(stale.current_graph, publisher.current_graph);
-        assert!(
+        assert_eq!(
             stale
                 .query(&QueryPlan::new("stale"), &scope)
-                .map_err(|error| eyre::eyre!(error.message))?
-                .is_empty()
+                .map_err(|error| eyre::eyre!(error.message))?,
+            Vec::new()
         );
         assert_eq!(
             stale

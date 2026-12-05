@@ -189,7 +189,7 @@ impl TrayWindowState {
                 return;
             }
             Err(error) => {
-                eprintln!("Failed loading machine daemon config: {error}");
+                tracing::error!(error = %error, "Failed loading machine daemon config");
                 return;
             }
         };

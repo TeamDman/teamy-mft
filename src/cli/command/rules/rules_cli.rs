@@ -4,6 +4,7 @@ use crate::cli::command::rules::remove::RulesRemoveArgs;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]
@@ -38,11 +39,11 @@ impl RuleArgs {
     /// # Errors
     ///
     /// Returns an error if the selected rules subcommand fails.
-    pub fn invoke(self) -> eyre::Result<()> {
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<()> {
         match self.command {
-            RulesCommand::Add(args) => args.invoke(),
-            RulesCommand::List(args) => args.invoke(),
-            RulesCommand::Remove(args) => args.invoke(),
+            RulesCommand::Add(args) => args.invoke(cancellation_scope),
+            RulesCommand::List(args) => args.invoke(cancellation_scope),
+            RulesCommand::Remove(args) => args.invoke(cancellation_scope),
         }
     }
 }

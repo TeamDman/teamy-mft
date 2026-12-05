@@ -3,7 +3,10 @@ use crate::paths::EnsureParentDirExists;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
+use std::io::Write;
 use std::path::PathBuf;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug, Default)]
 pub struct MoveArgs {
@@ -20,7 +23,8 @@ impl MoveArgs {
     ///
     /// Returns an error if the source file does not exist, the destination cannot be resolved,
     /// the move would overwrite an existing file, or the underlying rename fails.
-    pub fn invoke(self) -> eyre::Result<()> {
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<()> {
+        cancellation_scope.bail_if_cancelled()?;
         let source = self.source.trim();
         if source.is_empty() {
             eyre::bail!("source file path must not be empty");
@@ -48,8 +52,11 @@ impl MoveArgs {
         } else {
             destination_input
         };
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
         if source_path == destination_path {
-            println!("File already at {}", destination_path.display());
+            writeln!(writer, "File already at {}", destination_path.display())?;
+            writer.flush()?;
             return Ok(());
         }
         if destination_path.exists() {
@@ -68,48 +75,55 @@ impl MoveArgs {
                 error
             )
         })?;
-        println!(
+        writeln!(
+            writer,
             "Moved {} -> {}",
             source_path.display(),
             destination_path.display()
-        );
+        )?;
+        writer.flush()?;
 
         let sync_dir = MachineConfig::load()?.sync_dir;
         let rendered_source_path = source_path.to_string_lossy().into_owned();
         match crate::sync::sync_path_into_published_overlay(&sync_dir, &rendered_source_path) {
             Ok(drive_letter) => {
-                println!(
+                writeln!(
+                    writer,
                     "Ran `teamy-mft sync {}` automatically and updated the published overlay for drive {}.",
                     source_path.display(),
                     drive_letter
-                );
+                )?;
             }
             Err(error) => {
-                println!(
+                writeln!(
+                    writer,
                     "Tried running `teamy-mft sync {}` automatically, but it failed: {}",
                     source_path.display(),
                     error
-                );
+                )?;
             }
         }
 
         let rendered_destination_path = destination_path.to_string_lossy().into_owned();
         match crate::sync::sync_path_into_published_overlay(&sync_dir, &rendered_destination_path) {
             Ok(drive_letter) => {
-                println!(
+                writeln!(
+                    writer,
                     "Ran `teamy-mft sync {}` automatically and updated the published overlay for drive {}.",
                     destination_path.display(),
                     drive_letter
-                );
+                )?;
             }
             Err(error) => {
-                println!(
+                writeln!(
+                    writer,
                     "Tried running `teamy-mft sync {}` automatically, but it failed: {}",
                     destination_path.display(),
                     error
-                );
+                )?;
             }
         }
+        writer.flush()?;
 
         Ok(())
     }

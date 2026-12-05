@@ -11,6 +11,8 @@ use figue::{self as args};
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, PartialEq, Debug, Default)]
 pub struct ProfileResetArgs {
@@ -30,7 +32,8 @@ impl ProfileResetArgs {
     ///
     /// Returns an error if rule discovery fails, no matching files are found, the user declines
     /// confirmation, or any rename operation fails.
-    pub fn invoke(self) -> eyre::Result<()> {
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<()> {
+        cancellation_scope.bail_if_cancelled()?;
         let requested_profile = normalize_profile_name(
             (!self.profile.trim().is_empty()).then_some(self.profile.as_str()),
         )?;
@@ -57,18 +60,26 @@ impl ProfileResetArgs {
 
         let profile_name = requested_profile.as_deref().unwrap_or(DEFAULT_PROFILE_NAME);
         if !self.yes {
-            println!("The following files will be disabled for profile {profile_name}:");
+            let mut stdout = std::io::stdout().lock();
+            let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
+            writeln!(
+                writer,
+                "The following files will be disabled for profile {profile_name}:"
+            )?;
             for path in &selected_paths {
-                println!("{}", path.display());
+                writeln!(writer, "{}", path.display())?;
             }
-            print!(
+            write!(
+                writer,
                 "Rename {} discovered rule file(s) for profile {}? [y/N] ",
                 selected_paths.len(),
                 profile_name
-            );
-            std::io::stdout().flush()?;
+            )?;
+            writer.flush()?;
+            drop(stdout);
             let mut response = String::new();
             std::io::stdin().read_line(&mut response)?;
+            cancellation_scope.bail_if_cancelled()?;
             let confirmed = matches!(response.trim(), "y" | "Y" | "yes" | "YES" | "Yes");
             if !confirmed {
                 eyre::bail!("Aborted disabling rule files for profile {}", profile_name);
@@ -76,7 +87,10 @@ impl ProfileResetArgs {
         }
 
         let date_suffix = Local::now().format("%Y-%m-%d").to_string();
+        let mut stdout = std::io::stdout().lock();
+        let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
         for path in selected_paths {
+            cancellation_scope.bail_if_cancelled()?;
             let target = renamed_disabled_path(&path, &date_suffix)?;
             std::fs::rename(&path, &target).map_err(|error| {
                 eyre::eyre!(
@@ -86,8 +100,14 @@ impl ProfileResetArgs {
                     error
                 )
             })?;
-            println!("disabled={} -> {}", path.display(), target.display());
+            writeln!(
+                writer,
+                "disabled={} -> {}",
+                path.display(),
+                target.display()
+            )?;
         }
+        writer.flush()?;
 
         Ok(())
     }
