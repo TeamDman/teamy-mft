@@ -12,6 +12,8 @@ use tracing::debug;
 
 pub const MACHINE_ROOT_DIR_NAME: &str = "teamy_mft";
 pub const MACHINE_CONFIG_FILE_NAME: &str = "machine_config.json";
+pub const SERVICE_BIN_DIR_NAME: &str = "bin";
+pub const SERVICE_EXE_FILE_NAME: &str = "teamy-mft.exe";
 pub const DEFAULT_SERVICE_NAME: &str = "teamy-mft-daemon";
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\teamy-mft-daemon";
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
@@ -64,6 +66,12 @@ impl Deref for FacetPathBuf {
 impl From<PathBuf> for FacetPathBuf {
     fn from(value: PathBuf) -> Self {
         Self(value)
+    }
+}
+
+impl Default for FacetPathBuf {
+    fn default() -> Self {
+        Self(PathBuf::new())
     }
 }
 
@@ -200,6 +208,18 @@ pub fn machine_config_path() -> PathBuf {
     machine_root_dir().join(MACHINE_CONFIG_FILE_NAME)
 }
 
+/// Directory containing the admin-owned copy of the service binary.
+#[must_use]
+pub fn service_bin_dir() -> PathBuf {
+    machine_root_dir().join(SERVICE_BIN_DIR_NAME)
+}
+
+/// Admin-owned service binary that the SCM launches.
+#[must_use]
+pub fn installed_service_exe_path() -> PathBuf {
+    service_bin_dir().join(SERVICE_EXE_FILE_NAME)
+}
+
 #[must_use]
 pub fn default_sync_dir() -> PathBuf {
     machine_root_dir().join("cache")
@@ -207,10 +227,20 @@ pub fn default_sync_dir() -> PathBuf {
 
 /// # Errors
 ///
-/// Returns an error if the machine config cannot be written.
+/// Returns an error if the caller is not elevated, the machine config path crosses a
+/// reparse point, or the config cannot be written.
 pub fn save_machine_config(config: &MachineConfig) -> eyre::Result<()> {
+    if !crate::windows_utils::elevation::is_elevated() {
+        eyre::bail!(
+            "Refusing to modify the machine configuration at {} without administrator elevation. \
+             Run `teamy-mft install` (or another machine-config command) from an elevated terminal.",
+            machine_config_path().display()
+        );
+    }
     let path = machine_config_path();
+    crate::machine::security::verify_no_reparse_point_in_path(&path)?;
     path.ensure_parent_dir_exists()?;
+    crate::machine::security::verify_no_reparse_point_in_path(&path)?;
     let parent = path
         .parent()
         .wrap_err_with(|| format!("Machine config path {} has no parent", path.display()))?;
@@ -297,4 +327,20 @@ pub fn is_access_denied_error(error: &eyre::Report) -> bool {
         .chain()
         .filter_map(|source| source.downcast_ref::<io::Error>())
         .any(|source| source.kind() == io::ErrorKind::PermissionDenied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::installed_service_exe_path;
+    use super::machine_root_dir;
+    use super::service_bin_dir;
+
+    #[test]
+    fn service_binary_paths_live_under_machine_root() {
+        assert_eq!(service_bin_dir(), machine_root_dir().join("bin"));
+        assert_eq!(
+            installed_service_exe_path(),
+            service_bin_dir().join("teamy-mft.exe")
+        );
+    }
 }

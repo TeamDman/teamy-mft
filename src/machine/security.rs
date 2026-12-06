@@ -13,6 +13,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
+use windows::Win32::Foundation::GENERIC_ALL;
+use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Foundation::HLOCAL;
 use windows::Win32::Foundation::LocalFree;
@@ -42,6 +44,7 @@ use windows::Win32::Security::GetAce;
 use windows::Win32::Security::GetAclInformation;
 use windows::Win32::Security::GetTokenInformation;
 use windows::Win32::Security::INHERITED_ACE;
+use windows::Win32::Security::LookupAccountNameW;
 use windows::Win32::Security::OBJECT_INHERIT_ACE;
 use windows::Win32::Security::OWNER_SECURITY_INFORMATION;
 use windows::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
@@ -49,6 +52,7 @@ use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows::Win32::Security::PSID;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Security::SECURITY_MAX_SID_SIZE;
+use windows::Win32::Security::SID_NAME_USE;
 use windows::Win32::Security::TOKEN_QUERY;
 use windows::Win32::Security::TOKEN_USER;
 use windows::Win32::Security::TokenUser;
@@ -57,15 +61,37 @@ use windows::Win32::Security::WinBuiltinAdministratorsSid;
 use windows::Win32::Security::WinBuiltinUsersSid;
 use windows::Win32::Security::WinLocalSystemSid;
 use windows::Win32::Security::WinWorldSid;
+use windows::Win32::Storage::FileSystem::DELETE;
 use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+use windows::Win32::Storage::FileSystem::FILE_APPEND_DATA;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows::Win32::Storage::FileSystem::FILE_DELETE_CHILD;
 use windows::Win32::Storage::FileSystem::FILE_GENERIC_EXECUTE;
 use windows::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+use windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::FILE_WRITE_DATA;
+use windows::Win32::Storage::FileSystem::FILE_WRITE_EA;
+use windows::Win32::Storage::FileSystem::WRITE_DAC;
+use windows::Win32::Storage::FileSystem::WRITE_OWNER;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::System::Threading::OpenProcessToken;
 use windows::core::Owned;
 use windows::core::PCWSTR;
 use windows::core::PWSTR;
+
+const OWNER_WRITE_ACCESS_MASK: u32 = FILE_WRITE_DATA.0
+    | FILE_APPEND_DATA.0
+    | FILE_WRITE_EA.0
+    | FILE_WRITE_ATTRIBUTES.0
+    | FILE_DELETE_CHILD.0
+    | DELETE.0
+    | WRITE_DAC.0
+    | WRITE_OWNER.0
+    | GENERIC_WRITE.0
+    | GENERIC_ALL.0;
+
+const LOCAL_SYSTEM_SID_STRING: &str = "S-1-5-18";
+const BUILTIN_ADMINISTRATORS_SID_STRING: &str = "S-1-5-32-544";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
@@ -75,6 +101,7 @@ use windows::core::PWSTR;
 pub struct PathProtectionStatus {
     pub path_exists: bool,
     pub owner_sid_grant_present: bool,
+    pub owner_write_grant_present: bool,
     pub system_grant_present: bool,
     pub administrators_grant_present: bool,
     pub broad_read_grant_present: bool,
@@ -87,11 +114,17 @@ impl PathProtectionStatus {
     pub fn protection_enabled(&self) -> bool {
         self.path_exists
             && self.owner_sid_grant_present
+            && !self.owner_write_grant_present
             && self.system_grant_present
             && self.administrators_grant_present
             && self.inheritance_disabled
             && !self.broad_read_grant_present
     }
+}
+
+#[must_use]
+pub fn acl_mask_grants_write(access_mask: u32) -> bool {
+    access_mask & OWNER_WRITE_ACCESS_MASK != 0
 }
 
 #[must_use]
@@ -135,18 +168,103 @@ pub fn current_user_sid_string() -> eyre::Result<String> {
     Ok(sid)
 }
 
+/// Restrict a machine path so the installing owner can only read and execute it.
+///
+/// Only `SYSTEM` and `Administrators` keep full control. The owner keeps
+/// read/execute so the owner can use the machine cache without being able to
+/// tamper with it.
+///
 /// # Errors
 ///
 /// Returns an error if the directory ACL cannot be restricted.
 pub fn restrict_path_to_owner(path: &Path, owner_sid: &str) -> eyre::Result<()> {
     set_owner_to_administrators(path)?;
     let entries = [
-        AclGrant::full_control(Principal::SidString(owner_sid.to_owned())),
+        AclGrant::read_execute(Principal::SidString(owner_sid.to_owned())),
         AclGrant::full_control(Principal::WellKnown(WinLocalSystemSid)),
         AclGrant::full_control(Principal::WellKnown(WinBuiltinAdministratorsSid)),
     ];
     apply_restricted_acl_tree(path, &entries)?;
     Ok(())
+}
+
+/// Restrict a machine path and also grant the dedicated service SID full control.
+///
+/// This is used once the service account exists, so `NT SERVICE\<service_name>`
+/// can be resolved and added without weakening the owner's read/execute-only grant.
+///
+/// # Errors
+///
+/// Returns an error if the service SID cannot be resolved or the ACL cannot be applied.
+pub fn restrict_path_to_owner_with_service(
+    path: &Path,
+    owner_sid: &str,
+    service_name: &str,
+) -> eyre::Result<()> {
+    set_owner_to_administrators(path)?;
+    let mut entries = vec![
+        AclGrant::read_execute(Principal::SidString(owner_sid.to_owned())),
+        AclGrant::full_control(Principal::WellKnown(WinLocalSystemSid)),
+        AclGrant::full_control(Principal::WellKnown(WinBuiltinAdministratorsSid)),
+    ];
+    match service_account_sid_string(service_name) {
+        Ok(service_sid) => entries.push(AclGrant::full_control(Principal::SidString(service_sid))),
+        Err(error) => {
+            tracing::warn!(
+                service_name,
+                %error,
+                "Could not resolve the dedicated service SID; applying the owner/SYSTEM/Administrators ACL only"
+            );
+        }
+    }
+    apply_restricted_acl_tree(path, &entries)?;
+    Ok(())
+}
+
+/// Apply the admin-only protected DACL used for the installed service binary.
+///
+/// # Errors
+///
+/// Returns an error if the DACL cannot be applied.
+pub fn restrict_service_binary_path(path: &Path) -> eyre::Result<()> {
+    let entries = [
+        AclGrant::full_control(Principal::WellKnown(WinLocalSystemSid)),
+        AclGrant::full_control(Principal::WellKnown(WinBuiltinAdministratorsSid)),
+    ];
+    apply_restricted_acl_tree(path, &entries)
+}
+
+/// Resolve the SID string for a Windows service's dedicated service account.
+///
+/// # Errors
+///
+/// Returns an error if the account name cannot be resolved, for example because
+/// the service has not been created yet.
+pub fn service_account_sid_string(service_name: &str) -> eyre::Result<String> {
+    let account_name = format!(r"NT SERVICE\{service_name}");
+    let wide_account = account_name.easy_pcwstr()?;
+    let mut sid_buffer = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut sid_size = SECURITY_MAX_SID_SIZE;
+    let mut domain_buffer = vec![0u16; 256];
+    let mut domain_size = u32::try_from(domain_buffer.len())?;
+    let mut sid_name_use = SID_NAME_USE::default();
+    unsafe {
+        LookupAccountNameW(
+            PCWSTR::null(),
+            wide_account.as_ref(),
+            Some(PSID(sid_buffer.as_mut_ptr().cast())),
+            &mut sid_size,
+            Some(PWSTR(domain_buffer.as_mut_ptr())),
+            &mut domain_size,
+            &mut sid_name_use,
+        )
+    }
+    .wrap_err_with(|| format!("Failed resolving SID for {account_name}"))?;
+    let mut sid_string = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(PSID(sid_buffer.as_mut_ptr().cast()), &mut sid_string) }?;
+    let value = unsafe { sid_string.to_string() }?;
+    let _ = unsafe { LocalFree(Some(HLOCAL(sid_string.0.cast()))) };
+    Ok(value)
 }
 
 /// # Errors
@@ -162,16 +280,26 @@ pub fn allow_development_reads(path: &Path) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Grant read-only access to the machine config for the installing owner.
+///
+/// The daemon pipe is owner-only, so no other principal needs to read the
+/// machine config. The owner receives read/execute only; no non-admin principal
+/// ever receives write access to the machine config.
+///
 /// # Errors
 ///
 /// Returns an error if read/traverse grants for the machine config cannot be applied.
-pub fn allow_machine_config_reads(machine_root: &Path, config_path: &Path) -> eyre::Result<()> {
-    let entries = [AclGrant::read_execute(Principal::WellKnown(
-        WinBuiltinUsersSid,
+pub fn allow_machine_config_reads(
+    machine_root: &Path,
+    config_path: &Path,
+    owner_sid: &str,
+) -> eyre::Result<()> {
+    let entries = [AclGrant::read_execute(Principal::SidString(
+        owner_sid.to_owned(),
     ))];
     for path in [machine_root, config_path] {
         let current = read_path_security(path)?;
-        apply_acl(path, &entries, current.dacl, false).wrap_err_with(|| {
+        apply_acl(path, &entries, current.dacl, true).wrap_err_with(|| {
             format!(
                 "Failed applying machine config read ACL for {}",
                 path.display()
@@ -335,6 +463,46 @@ fn descendant_paths_including_root(root: &Path) -> eyre::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Reject an existing path that is an NTFS reparse point (symlink or junction).
+///
+/// Missing paths are accepted so callers can validate a destination before creating it.
+///
+/// # Errors
+///
+/// Returns an error if metadata cannot be read or the path is a reparse point.
+pub fn verify_not_reparse_point(path: &Path) -> eyre::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
+            eyre::bail!(
+                "Refusing to use {} because it is a reparse point (symlink or junction)",
+                path.display()
+            );
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).wrap_err_with(|| format!("Failed reading metadata for {}", path.display()))
+        }
+    }
+}
+
+/// Reject a path if it, or any existing ancestor up to the volume root, is a reparse point.
+///
+/// # Errors
+///
+/// Returns an error if metadata cannot be read or any component is a reparse point.
+pub fn verify_no_reparse_point_in_path(path: &Path) -> eyre::Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    for ancestor in absolute.ancestors() {
+        verify_not_reparse_point(ancestor)?;
+    }
+    Ok(())
+}
+
 fn apply_acl(
     path: &Path,
     grants: &[AclGrant],
@@ -409,6 +577,7 @@ pub fn query_path_protection_status(
         return Ok(PathProtectionStatus {
             path_exists: false,
             owner_sid_grant_present: false,
+            owner_write_grant_present: false,
             system_grant_present: false,
             administrators_grant_present: false,
             broad_read_grant_present: false,
@@ -427,6 +596,10 @@ pub fn query_path_protection_status(
     Ok(PathProtectionStatus {
         path_exists: true,
         owner_sid_grant_present: aces.iter().any(|ace| ace.sid_equals(owner_sid.as_psid())),
+        owner_write_grant_present: aces
+            .iter()
+            .filter(|ace| ace.sid_equals(owner_sid.as_psid()))
+            .any(|ace| acl_mask_grants_write(ace.access_mask)),
         system_grant_present: aces.iter().any(|ace| ace.sid_equals(system_sid.as_psid())),
         administrators_grant_present: aces
             .iter()
@@ -516,6 +689,23 @@ impl AllowedAceView {
     }
 }
 
+/// Build the protected DACL for a daemon staging file.
+///
+/// `SYSTEM` and `Administrators` always receive full control. A non-SYSTEM
+/// process token is added so acquisition can write the file, but an
+/// unprivileged owner is never granted write access when the daemon runs as
+/// `SYSTEM`.
+#[must_use]
+pub fn private_snapshot_sddl(current_process_sid: &str) -> String {
+    if current_process_sid == LOCAL_SYSTEM_SID_STRING
+        || current_process_sid == BUILTIN_ADMINISTRATORS_SID_STRING
+    {
+        String::from("D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+    } else {
+        format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{current_process_sid})")
+    }
+}
+
 /// Create staging with a protected DACL in the `CreateFileW` call itself.
 /// During acquisition and flush, a crash cannot expose data through inherited directory grants.
 ///
@@ -531,7 +721,7 @@ pub(crate) fn create_private_snapshot(parent: &Path) -> eyre::Result<tempfile::N
     use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
     use windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
     let sid = current_user_sid_string()?;
-    let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})");
+    let sddl = private_snapshot_sddl(&sid);
     let wide_sddl = sddl.easy_pcwstr()?;
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     unsafe {
@@ -735,6 +925,7 @@ pub fn warn_if_path_protection_disabled(path: &Path, status: &PathProtectionStat
     tracing::warn!(
         sync_dir = %path.display(),
         broad_read_grant_present = status.broad_read_grant_present,
+        owner_write_grant_present = status.owner_write_grant_present,
         "Machine cache protection is disabled; this can be expected while developing teamy-mft locally or primarily using teamy-mft without the daemon. {recovery}"
     );
 }
@@ -762,6 +953,11 @@ pub fn write_path_protection_status<W: std::io::Write + ?Sized>(
         writer,
         "machine-protection-owner-grant-present={}",
         status.owner_sid_grant_present
+    )?;
+    writeln!(
+        writer,
+        "machine-protection-owner-write-grant-present={}",
+        status.owner_write_grant_present
     )?;
     writeln!(
         writer,
@@ -857,6 +1053,114 @@ pub fn wide_pcwstr(buffer: &[u16]) -> PCWSTR {
 }
 
 #[cfg(test)]
+mod privilege_boundary_tests {
+    use super::PathProtectionStatus;
+    use super::acl_mask_grants_write;
+    use super::private_snapshot_sddl;
+    use super::verify_no_reparse_point_in_path;
+    use super::write_path_protection_status;
+    use windows::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+    use windows::Win32::Storage::FileSystem::FILE_WRITE_DATA;
+    use windows::Win32::Storage::FileSystem::WRITE_DAC;
+
+    fn protected_status() -> PathProtectionStatus {
+        PathProtectionStatus {
+            path_exists: true,
+            owner_sid_grant_present: true,
+            owner_write_grant_present: false,
+            system_grant_present: true,
+            administrators_grant_present: true,
+            broad_read_grant_present: false,
+            inheritance_disabled: true,
+            raw_acl: String::new(),
+        }
+    }
+
+    #[test]
+    fn owner_write_mask_only_flags_mutating_access() {
+        assert!(!acl_mask_grants_write(FILE_GENERIC_READ.0));
+        assert!(acl_mask_grants_write(FILE_WRITE_DATA.0));
+        assert!(acl_mask_grants_write(WRITE_DAC.0));
+    }
+
+    #[test]
+    fn protection_requires_owner_without_write_access() {
+        let status = protected_status();
+        assert!(status.protection_enabled());
+
+        let status = PathProtectionStatus {
+            owner_write_grant_present: true,
+            ..protected_status()
+        };
+        assert!(!status.protection_enabled());
+    }
+
+    #[test]
+    fn system_staging_sddl_does_not_grant_an_unprivileged_owner_write() {
+        let sddl = private_snapshot_sddl("S-1-5-18");
+        assert_eq!(sddl, "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+        assert!(!sddl.contains("S-1-5-21"));
+    }
+
+    #[test]
+    fn interactive_staging_sddl_keeps_the_creating_token() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert_eq!(
+            private_snapshot_sddl(sid),
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})")
+        );
+    }
+
+    #[test]
+    fn protection_status_reports_owner_write_grant() -> eyre::Result<()> {
+        let status = PathProtectionStatus {
+            owner_write_grant_present: true,
+            ..protected_status()
+        };
+        let mut output = Vec::new();
+        write_path_protection_status(&mut output, &status)?;
+        let output = String::from_utf8(output)?;
+        assert!(output.contains("machine-protection-owner-write-grant-present=true"));
+        assert!(output.contains("machine-protection-enabled=false"));
+        Ok(())
+    }
+
+    #[test]
+    fn normal_temporary_path_has_no_reparse_point() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        verify_no_reparse_point_in_path(&directory.path().join("missing").join("child"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn directory_symlink_is_rejected_when_creatable() -> eyre::Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("target");
+        std::fs::create_dir(&target)?;
+        let link = root.path().join("link");
+        match std::os::windows::fs::symlink_dir(&target, &link) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    || error.raw_os_error()
+                        == Some(
+                            windows::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD
+                                .0
+                                .cast_signed(),
+                        ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let error = verify_no_reparse_point_in_path(&link.join("child"))
+            .expect_err("a reparse point in the path must be rejected");
+        assert!(error.to_string().contains("reparse point"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod snapshot_dacl_tests {
     use super::*;
     #[test]
@@ -903,9 +1207,16 @@ mod private_staging_tests {
         assert_eq!(staging.as_file().metadata()?.len(), 0);
         let status = query_path_protection_status(staging.path(), &sid)?;
         assert!(
-            status.protection_enabled(),
+            status.owner_sid_grant_present,
+            "the creating token must be able to write staging"
+        );
+        assert!(
+            !status.broad_read_grant_present,
             "initial DACL must exclude inherited broad grants"
         );
+        assert!(status.system_grant_present);
+        assert!(status.administrators_grant_present);
+        assert!(status.inheritance_disabled);
         Ok(())
     }
 }

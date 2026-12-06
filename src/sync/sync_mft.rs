@@ -226,7 +226,11 @@ mod tests {
                     let staging = entries.iter().find(|path| **path != output).unwrap();
                     let status =
                         crate::machine::security::query_path_protection_status(staging, &sid)?;
-                    assert!(status.protection_enabled());
+                    assert!(status.owner_sid_grant_present);
+                    assert!(!status.broad_read_grant_present);
+                    assert!(status.system_grant_present);
+                    assert!(status.administrators_grant_present);
+                    assert!(status.inheritance_disabled);
                     assert_eq!(std::fs::metadata(staging)?.len(), 0);
                     observed = true;
                     writer.write_all(b"replacement")?;

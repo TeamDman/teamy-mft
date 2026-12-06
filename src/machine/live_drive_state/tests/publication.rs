@@ -1,46 +1,74 @@
 use super::*;
-use crate::machine::daemon_log::DaemonLogLevel;
-use crate::machine::daemon_log::DaemonTraceLayer;
-use crate::machine::daemon_log::snapshot_for_correlation;
-use crate::machine::ipc::CorrelationId;
 use tracing_subscriber::prelude::*;
+
+#[derive(Clone, Default)]
+struct SharedBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+struct SharedBufferWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBufferWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuffer {
+    type Writer = SharedBufferWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SharedBufferWriter(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl SharedBuffer {
+    fn contents(&self) -> eyre::Result<String> {
+        let bytes = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Ok(String::from_utf8(bytes)?)
+    }
+}
 
 #[test]
 fn overlay_flush_logs_start_and_completion_in_order() -> eyre::Result<()> {
     CancellationToken::new().with_scope(|scope| {
         let cache = tempfile::tempdir()?;
         let mut state = state_from_graph(cache.path(), DriveLetter::C, base_graph(), &[]);
-        let correlation_id = CorrelationId::new();
-        let subscriber = tracing_subscriber::registry().with(DaemonTraceLayer);
+        let output = SharedBuffer::default();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(output.clone()),
+        );
         tracing::subscriber::with_default(subscriber, || {
-            let _span = tracing::info_span!(
-                "daemon_rpc",
-                correlation_id = %correlation_id,
-                rpc_method = "sync"
-            )
-            .entered();
+            let _span = tracing::info_span!("daemon_rpc", rpc_method = "sync").entered();
             state.flush_published(&scope)
         })?;
 
-        let events = snapshot_for_correlation(&correlation_id)
-            .into_iter()
-            .filter(|event| event.level == DaemonLogLevel::Info)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            events
-                .iter()
-                .map(|event| event.message.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "Flushing overlay index and checkpoint",
-                "Flushed overlay index and checkpoint",
-            ]
-        );
+        let output = output.contents()?;
+        let start = output
+            .find("Flushing overlay index and checkpoint")
+            .expect("flush start must be logged");
+        let finish = output
+            .find("Flushed overlay index and checkpoint")
+            .expect("flush completion must be logged");
+        assert!(start < finish, "flush logs must be ordered: {output}");
         assert!(
-            events[1]
-                .fields
-                .iter()
-                .any(|field| field.key == "elapsed_ms")
+            output[finish..]
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains("elapsed_ms")),
+            "completion log must include elapsed_ms: {output}"
         );
         Ok(())
     })

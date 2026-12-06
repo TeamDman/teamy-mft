@@ -7,6 +7,7 @@ use crate::cli::command::service::start::ServiceStartArgs;
 use crate::cli::command::service::status::ServiceStatusArgs;
 use crate::cli::command::service::stop::ServiceStopArgs;
 use crate::cli::command::service::uninstall::ServiceUninstallArgs;
+use crate::cli::command::service::upgrade::ServiceUpgradeArgs;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue::{self as args};
@@ -26,6 +27,8 @@ pub enum ServiceCommand {
     Install(ServiceInstallArgs),
     /// Uninstall the machine-wide Windows service and optionally purge its cache
     Uninstall(ServiceUninstallArgs),
+    /// Replace the privileged daemon binary and update the existing service registration
+    Upgrade(ServiceUpgradeArgs),
     /// Start the machine-wide Windows service
     Start(ServiceStartArgs),
     /// Stop the machine-wide Windows service if it is running
@@ -60,6 +63,7 @@ impl ServiceArgs {
         match self.command {
             ServiceCommand::Install(args) => args.invoke(console_pid, &cancellation_scope),
             ServiceCommand::Uninstall(args) => args.invoke(console_pid, &cancellation_scope),
+            ServiceCommand::Upgrade(args) => args.invoke(console_pid, &cancellation_scope),
             ServiceCommand::Start(args) => args.invoke(&cancellation_scope),
             ServiceCommand::Stop(args) => args.invoke(console_pid, &cancellation_scope),
             ServiceCommand::Status(args) => args.invoke(&cancellation_scope),

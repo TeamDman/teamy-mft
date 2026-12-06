@@ -50,6 +50,13 @@ impl ServiceStatusArgs {
         if let Some(config) = config {
             writeln!(writer, "machine-cache-root={}", config.sync_dir.display())?;
             writeln!(writer, "machine-pipe-name={}", config.pipe_name)?;
+            if let Some(installed_service_exe_path) = &config.installed_service_exe_path {
+                writeln!(
+                    writer,
+                    "machine-service-binary={}",
+                    installed_service_exe_path.display()
+                )?;
+            }
         }
         if let Some(ready_daemon) = daemon_ready {
             writeln!(

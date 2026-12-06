@@ -55,7 +55,9 @@ impl SyncRequest {
     pub async fn execute(self, cancel: &CancellationScope) -> eyre::Result<SyncResult> {
         cancel.bail_if_cancelled()?;
         ensure_elevated(self.console_pid)?;
+        crate::machine::security::verify_no_reparse_point_in_path(&self.sync_dir)?;
         std::fs::create_dir_all(&self.sync_dir)?;
+        crate::machine::security::verify_no_reparse_point_in_path(&self.sync_dir)?;
         let _directory_guard = DirectoryExclusivityGuard::acquire(&self.sync_dir)?;
         let drives = self.prepare()?;
         let mut live_drives = Vec::new();

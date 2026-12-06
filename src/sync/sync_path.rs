@@ -18,6 +18,7 @@ pub fn sync_path_into_published_overlay(sync_dir: &Path, path: &str) -> eyre::Re
     let target_path = resolve_sync_target_path(path)?;
     let rendered_path = target_path.display().to_string();
     let drive_letter = DriveLetter::from_absolute_windows_path(&target_path)?;
+    crate::machine::security::verify_no_reparse_point_in_path(sync_dir)?;
     let published_paths = DriveArtifactInfo::new(sync_dir, drive_letter);
     let _guard = DirectoryExclusivityGuard::acquire(sync_dir)?;
     if !published_paths.base_index_path.is_file() {
@@ -58,6 +59,7 @@ pub fn sync_path_recursively_into_published_overlay(
 
     let rendered_path = target_path.display().to_string();
     let drive_letter = DriveLetter::from_absolute_windows_path(&target_path)?;
+    crate::machine::security::verify_no_reparse_point_in_path(sync_dir)?;
     let published_paths = DriveArtifactInfo::new(sync_dir, drive_letter);
     let _guard = DirectoryExclusivityGuard::acquire(sync_dir)?;
     if !published_paths.base_index_path.is_file() {

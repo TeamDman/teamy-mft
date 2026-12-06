@@ -7,6 +7,7 @@ mod start;
 mod status;
 mod stop;
 mod uninstall;
+mod upgrade;
 mod watch_usn;
 
 pub use install::ServiceInstallArgs;
@@ -20,4 +21,5 @@ pub use start::ServiceStartArgs;
 pub use status::ServiceStatusArgs;
 pub use stop::ServiceStopArgs;
 pub use uninstall::ServiceUninstallArgs;
+pub use upgrade::ServiceUpgradeArgs;
 pub use watch_usn::ServiceWatchUsnArgs;

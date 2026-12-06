@@ -22,6 +22,10 @@ pub struct MachineConfig {
     pub pipe_name: String,
     pub service_name: String,
     pub idle_timeout_secs: u64,
+    /// Canonical privileged service binary path. `None` only for legacy configs;
+    /// [`Self::with_normalized_defaults`] fills it during load.
+    #[facet(default)]
+    pub installed_service_exe_path: Option<FacetPathBuf>,
     #[facet(default)]
     pub ignored_rules_path_patterns: Vec<String>,
 }
@@ -36,12 +40,19 @@ impl MachineConfig {
             pipe_name: String::from(DEFAULT_PIPE_NAME),
             service_name: String::from(DEFAULT_SERVICE_NAME),
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            installed_service_exe_path: Some(
+                crate::machine::config::installed_service_exe_path().into(),
+            ),
             ignored_rules_path_patterns: default_ignored_rules_path_patterns(),
         }
     }
 
     #[must_use]
     pub fn with_normalized_defaults(mut self) -> Self {
+        if self.installed_service_exe_path.is_none() {
+            self.installed_service_exe_path =
+                Some(crate::machine::config::installed_service_exe_path().into());
+        }
         if self.ignored_rules_path_patterns.is_empty() {
             self.ignored_rules_path_patterns = default_ignored_rules_path_patterns();
         }
@@ -146,6 +157,10 @@ mod tests {
         assert_eq!(
             config.ignored_rules_path_patterns,
             default_ignored_rules_path_patterns()
+        );
+        assert_eq!(
+            config.installed_service_exe_path,
+            Some(crate::machine::config::installed_service_exe_path().into())
         );
         assert!(
             config
