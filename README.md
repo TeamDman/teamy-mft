@@ -21,46 +21,46 @@ teamy-mft sync
 # Inspect cache freshness for the indexed query files on each drive
 teamy-mft status
 
-# Query indexed paths
-teamy-mft query ".mp4> album" ".opus> album" ".mp3> album"
+# Query indexed paths (positional arguments are ANDed; quote `|` for OR groups)
+teamy-mft query album .mp4>
+teamy-mft query "album .mp4> | album .opus> | album .mp3>"
+teamy-mft query album .mp4> "|" album .opus>
 
-# Add a privacy-preserving exclusion rule to the default profile
-teamy-mft rules add exclude FirstName
+# Apply explicit filter rules directly on a query
+teamy-mft query .rs> --rule "EXCLUDE **\\target\\**"
 
-# Add a profile-specific include rule with explicit ordering
-teamy-mft rules add --profile mc-modding --order 100 include "C:\\Repos\\Minecraft\\**\\*.java"
-
-# Query with a profile-specific ruleset
-teamy-mft query ".java>" --profile mc-modding
-
-# See which rule files are active for one profile
-teamy-mft rules list --profile mc-modding
-
-# See which profiles exist
-teamy-mft profile list
+# Combine allowlist rules with explicit ordering (or load them from a file / stdin via --rules-file)
+teamy-mft query .java> --rule "DEFAULT RULE IS EXCLUDE" --rule "ORDER 100 INCLUDE C:\\Repos\\Minecraft\\**\\*.java"
+teamy-mft query .rs> --rules-file .\filters.rules
 ```
 
 ## Library Usage
 
 ```rust
-use teamy_mft::cli::command::query::QueryArgs;
-use teamy_mft::query::QueryExecutionOptions;
-use teamy_mft::query::QueryIgnoreBehavior;
+use std::ops::ControlFlow;
+use teamy_mft::cancellation::install_ctrlc_handler;
+use teamy_mft::query::QueryFilterRuleLine;
+use teamy_mft::query::QueryNeedle;
+use teamy_mft::query::QueryPlan;
+use teamy_mft::query::QueryRule;
+use teamy_mft::query::QueryRuntime;
 
 fn main() -> eyre::Result<()> {
-    // By default, queries honor discovered `.teamy_mft_rules` files.
-    for path in QueryArgs::new("<.git>").invoke()? {
-        if let Some(repo_root) = path.parent() {
-            println!("{} ({})", repo_root.display(), path.display());
-        }
-    }
+    let cancel = install_ctrlc_handler()?;
+    cancel.with_scope(|cancel| {
+        let mut plan = QueryPlan::single_rule(QueryRule::EqualsCaseInsensitive(
+            QueryNeedle::new(".git"),
+        ));
+        plan.filter_rules
+            .push(QueryFilterRuleLine::parse(r"EXCLUDE **\target\**")?);
 
-    // Library callers can also opt out explicitly.
-    let _unfiltered = QueryArgs::new("FirstName").invoke_with_options(QueryExecutionOptions {
-        ignore: QueryIgnoreBehavior::Disabled,
-    })?;
-
-    Ok(())
+        QueryRuntime::published_index_only().visit_rows(plan, &cancel, |row| {
+            if let Some(repo_root) = row.parent() {
+                println!("{} ({})", repo_root.display(), row.path);
+            }
+            Ok(ControlFlow::Continue(()))
+        })
+    })
 }
 ```
 

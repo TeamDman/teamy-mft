@@ -74,7 +74,7 @@ fn cached_overlay_state_wins_before_deleted_visibility() -> eyre::Result<()> {
                     only_deleted,
                     ..QueryPlan::new("<CACHEDIR.TAG>")
                 };
-                let filter = crate::query::QueryRowFilter::new(&plan, None)?;
+                let filter = crate::query::QueryRowFilter::new(&plan)?;
                 let mut states = Vec::new();
                 let _flow = cache.visit_rows(&plan, &filter, &scope, |row| {
                     states.push(row.has_deleted_entries);
@@ -161,7 +161,7 @@ fn published_queries_ignore_unrelated_overlay_generations() -> eyre::Result<()> 
                 include_deleted: true,
                 ..QueryPlan::new("<CACHEDIR.TAG>")
             };
-            let filter = crate::query::QueryRowFilter::new(&plan, None)?;
+            let filter = crate::query::QueryRowFilter::new(&plan)?;
             let cache = super::CachedPublishedDriveQuery::load(DriveLetter::C, temp_dir.path())?;
             let mut cached_states = Vec::new();
             let _flow = cache.visit_rows(&plan, &filter, &scope, |row| {

@@ -1,13 +1,10 @@
 use crate::query::MatchingRowIndices;
 use crate::query::QueryRule;
-use crate::query::query_string::validate_query_input;
-use arbitrary::Arbitrary;
 use facet::Facet;
 use std::fmt::Display;
 use std::str::FromStr;
 
-#[derive(Debug, Clone, PartialEq, Facet)]
-#[facet(opaque, proxy = String)]
+#[derive(Debug, Clone, PartialEq, Eq, Facet)]
 pub struct QueryGroup {
     pub rules: Vec<QueryRule>,
 }
@@ -132,45 +129,6 @@ impl Display for QueryGroup {
             write!(f, "{rule}")?;
         }
         Ok(())
-    }
-}
-
-impl TryFrom<String> for QueryGroup {
-    type Error = String;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        validate_query_input(&value).map_err(|error| error.to_string())?;
-        Self::parse(&value)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "query group cannot be empty".to_owned())
-    }
-}
-
-impl From<QueryGroup> for String {
-    fn from(value: QueryGroup) -> Self {
-        value.to_string()
-    }
-}
-
-impl From<&QueryGroup> for String {
-    fn from(value: &QueryGroup) -> Self {
-        value.to_string()
-    }
-}
-
-impl<'a> Arbitrary<'a> for QueryGroup {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let input = String::arbitrary(u)?;
-        Ok(if validate_query_input(&input).is_ok() {
-            Self::parse(&input).ok().flatten()
-        } else {
-            None
-        }
-        .unwrap_or_else(|| {
-            Self::parse("query")
-                .expect("fallback query should parse")
-                .expect("fallback query should produce a group")
-        }))
     }
 }
 

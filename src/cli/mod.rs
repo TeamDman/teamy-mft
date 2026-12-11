@@ -58,77 +58,20 @@ mod tests {
     }
 
     #[test]
-    fn rules_accepts_drive_long_alias() {
-        let args: crate::cli::command::rules::RuleArgs =
-            figue::from_slice(&["list", "--drive", "CD"]).unwrap();
-
-        let crate::cli::command::rules::RulesCommand::List(args) = args.command else {
-            panic!("expected rules list command");
-        };
-        assert_eq!(args.drive_letter_pattern.as_ref(), "CD");
-    }
-
-    #[test]
-    fn rules_add_accepts_rules_file_and_drive_alias() {
-        let args: crate::cli::command::rules::RuleArgs = figue::from_slice(&[
-            "add",
-            "--profile",
-            "my-profile-123",
-            "--rules-file",
-            r".\teamy-mft-rules.my-profile-123.teamy_mft_rules",
-            "--drive",
-            "CD",
-            "include",
-            r"C:\Repos\teamy-mft\src\**",
-        ])
-        .unwrap();
-
-        let crate::cli::command::rules::RulesCommand::Add(args) = args.command else {
-            panic!("expected rules add command");
-        };
-        assert_eq!(args.drive_letter_pattern.as_ref(), "CD");
-        assert_eq!(
-            args.rules_file.as_deref(),
-            Some(r".\teamy-mft-rules.my-profile-123.teamy_mft_rules")
-        );
-    }
-
-    #[test]
-    fn rules_remove_parses_directive_based_shape() {
-        let args: crate::cli::command::rules::RuleArgs = figue::from_slice(&[
-            "remove",
-            "--profile",
-            "my-profile-123",
-            "--order",
-            "10",
-            "exclude",
-            r"C:\Repos\secret\**",
-        ])
-        .unwrap();
-
-        let crate::cli::command::rules::RulesCommand::Remove(args) = args.command else {
-            panic!("expected rules remove command");
-        };
-        assert_eq!(args.profile.as_deref(), Some("my-profile-123"));
-        assert_eq!(args.order, Some(10));
-    }
-
-    #[test]
     fn move_accepts_source_and_directory_target() {
-        let cli: Cli = figue::from_slice(&["move", r".\a.teamy_mft_rules", ".\\rules\\"]).unwrap();
+        let cli: Cli = figue::from_slice(&["move", r".\a.txt", ".\\archive\\"]).unwrap();
 
         let Command::Move(args) = cli.command else {
             panic!("expected move command");
         };
-        assert_eq!(args.source, r".\a.teamy_mft_rules");
-        assert_eq!(args.destination, ".\\rules\\");
+        assert_eq!(args.source, r".\a.txt");
+        assert_eq!(args.destination, ".\\archive\\");
     }
 
     #[test]
     fn mv_alias_matches_move() {
-        let canonical: Cli =
-            figue::from_slice(&["move", r".\a.teamy_mft_rules", ".\\rules\\"]).unwrap();
-        let alias: Cli = figue::from_slice(&["mv", r".\a.teamy_mft_rules", ".\\rules\\"]).unwrap();
+        let canonical: Cli = figue::from_slice(&["move", r".\a.txt", ".\\archive\\"]).unwrap();
+        let alias: Cli = figue::from_slice(&["mv", r".\a.txt", ".\\archive\\"]).unwrap();
 
         assert_eq!(alias, canonical);
     }
@@ -145,30 +88,23 @@ mod tests {
 
     #[test]
     fn sync_accepts_target_path() {
-        let cli: Cli = figue::from_slice(&["sync", r".\filters.teamy_mft_rules"]).unwrap();
+        let cli: Cli = figue::from_slice(&["sync", r".\filters.txt"]).unwrap();
 
         let Command::Sync(args) = cli.command else {
             panic!("expected sync command");
         };
-        assert_eq!(
-            args.plan.path.as_deref(),
-            Some(r".\filters.teamy_mft_rules")
-        );
+        assert_eq!(args.plan.path.as_deref(), Some(r".\filters.txt"));
     }
 
     #[test]
     fn sync_accepts_recursive_target_path() {
-        let cli: Cli =
-            figue::from_slice(&["sync", "--recursive", r".\filters.teamy_mft_rules"]).unwrap();
+        let cli: Cli = figue::from_slice(&["sync", "--recursive", r".\filters.txt"]).unwrap();
 
         let Command::Sync(args) = cli.command else {
             panic!("expected sync command");
         };
         assert!(args.plan.recursive);
-        assert_eq!(
-            args.plan.path.as_deref(),
-            Some(r".\filters.teamy_mft_rules")
-        );
+        assert_eq!(args.plan.path.as_deref(), Some(r".\filters.txt"));
     }
 
     #[test]
@@ -178,7 +114,7 @@ mod tests {
         let Command::Query(args) = cli.command else {
             panic!("expected query command");
         };
-        assert_eq!(args.plan.drive_letter_pattern.as_ref(), "CD");
+        assert_eq!(args.drive_letter_pattern.as_ref(), "CD");
     }
 
     #[test]
@@ -190,30 +126,84 @@ mod tests {
             panic!("expected query command");
         };
         assert_eq!(
-            args.plan.r#in,
+            args.r#in,
             vec![String::from(r".\src"), String::from(r".\tests")]
         );
     }
 
     #[test]
-    fn profile_accepts_profiles_alias() {
-        let canonical: Cli = figue::from_slice(&["profile", "list"]).unwrap();
-        let alias: Cli = figue::from_slice(&["profiles", "list"]).unwrap();
+    fn query_cli_ands_positional_args_and_splits_pipe_or_groups() -> eyre::Result<()> {
+        let multi_arg: Cli = figue::from_slice(&["query", "flower", ".jar>"]).unwrap();
+        let single_arg: Cli = figue::from_slice(&["query", "flower .jar>"]).unwrap();
+        let (Command::Query(multi_arg), Command::Query(single_arg)) =
+            (multi_arg.command, single_arg.command)
+        else {
+            panic!("expected query commands");
+        };
+        let multi_plan = multi_arg.to_query_plan()?;
+        let single_plan = single_arg.to_query_plan()?;
+        assert_eq!(multi_plan, single_plan);
+        assert_eq!(multi_plan.query.groups.len(), 1);
+        assert_eq!(multi_plan.query.groups[0].rules.len(), 2);
 
-        assert_eq!(alias, canonical);
+        let inline_or: Cli = figue::from_slice(&["query", "flower .jar> | trees.zip"]).unwrap();
+        let token_or: Cli =
+            figue::from_slice(&["query", "flower", ".jar>", "|", "trees.zip"]).unwrap();
+        let (Command::Query(inline_or), Command::Query(token_or)) =
+            (inline_or.command, token_or.command)
+        else {
+            panic!("expected query commands");
+        };
+        let inline_or_plan = inline_or.to_query_plan()?;
+        let token_or_plan = token_or.to_query_plan()?;
+        assert_eq!(inline_or_plan, token_or_plan);
+        assert_eq!(inline_or_plan.query.groups.len(), 2);
+        assert!(inline_or_plan.query.matches("flower.jar"));
+        assert!(inline_or_plan.query.matches("trees.zip"));
+        assert!(!inline_or_plan.query.matches("flower.zip"));
+        Ok(())
     }
 
     #[test]
-    fn profile_tutorial_parses() {
-        let cli: Cli = figue::from_slice(&["profile", "tutorial"]).unwrap();
+    fn query_cli_accepts_explicit_rules_and_rules_files() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let rules_path = temp_dir.path().join("filters.rules");
+        std::fs::write(&rules_path, "DEFAULT RULE IS EXCLUDE\nINCLUDE .\n")?;
+        let rules_path_str = rules_path.display().to_string();
 
-        let Command::Profile(args) = cli.command else {
-            panic!("expected profile command");
+        let cli: Cli = figue::from_slice(&[
+            "query",
+            ".rs>",
+            "--rules-file",
+            &rules_path_str,
+            "--rule",
+            r"EXCLUDE **\target\**",
+        ])
+        .unwrap();
+
+        let Command::Query(args) = cli.command else {
+            panic!("expected query command");
         };
-        assert!(matches!(
-            args.command,
-            crate::cli::command::profile::ProfileCommand::Tutorial(_)
-        ));
+        let plan = args.to_query_plan()?;
+        assert_eq!(plan.filter_rules.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn removed_profile_and_rules_commands_and_flags_are_rejected() {
+        for argv in [
+            vec!["profile", "list"],
+            vec!["profiles", "list"],
+            vec!["rule", "list"],
+            vec!["rules", "list"],
+            vec!["query", "--profile", "default", "Cargo.toml"],
+        ] {
+            let outcome = figue::from_slice::<Cli>(&argv);
+            assert!(
+                outcome.into_result().is_err(),
+                "expected removed CLI syntax to be rejected: {argv:?}"
+            );
+        }
     }
 
     #[test]

@@ -12,7 +12,6 @@ use crate::machine::config::save_checkpoint;
 use crate::machine::ipc::MachineError;
 use crate::machine::usn::VolumeUsnJournalHandle;
 use crate::query::Pathlike;
-use crate::query::QueryFilterRules;
 use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
 use crate::query::QueryRowFilter;
@@ -314,13 +313,7 @@ impl LiveDriveState {
         if cancel.is_cancelled() {
             return Ok(Vec::new());
         }
-        let filter_rules = QueryFilterRules::discover_for_drive_letters(
-            &[self.drive_letter],
-            &self.sync_dir,
-            request.profile.as_deref(),
-        )
-        .map_err(|error| MachineError::degraded(format!("{error:#}")))?;
-        let filter = QueryRowFilter::new(request, Some(filter_rules))
+        let filter = QueryRowFilter::new(request)
             .map_err(|error| MachineError::request_invalid(format!("{error:#}")))?;
         self.query_indexed_with_cancel(request, &filter, cancel)
     }

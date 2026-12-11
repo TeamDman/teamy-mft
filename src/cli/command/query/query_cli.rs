@@ -1,14 +1,21 @@
 use crate::presentation::ResultListPresentation;
+use crate::query::QueryFilterRuleLine;
+use crate::query::QueryFilterRules;
+use crate::query::QueryLimit;
 use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
 use crate::query::QueryRuntime;
+use crate::query::QueryString;
+use crate::windows_utils::storage::DriveLetterPattern;
 use arbitrary::Arbitrary;
 use eyre::ensure;
 use facet::Facet;
 use figue::{self as args};
 use std::io::IsTerminal;
+use std::io::Read;
 use std::io::Write;
 use std::ops::ControlFlow;
+use std::path::Path;
 use teamy_cancellation::CancellableWriter;
 use teamy_cancellation::CancellationScope;
 use tracing::debug;
@@ -16,9 +23,42 @@ use tracing::instrument;
 
 #[derive(Facet, PartialEq, Debug, Arbitrary, Default, Clone)]
 #[facet(rename_all = "kebab-case")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI flags map directly to independent query toggles"
+)]
 pub struct QueryArgs {
-    #[facet(flatten)]
-    pub plan: QueryPlan,
+    /// Fast query terms. Positional arguments and whitespace-separated terms are `AND`ed; use `|` (quoted in shells, e.g. `"a b | c"` or `a b "|" c`) for `OR` groups. Omit to match all paths.
+    #[facet(args::positional, default)]
+    pub query: Vec<String>,
+    /// Restrict results to these paths. Directories include descendants; files match exactly. Repeat `--in` to OR scopes.
+    #[facet(args::named, default)]
+    pub r#in: Vec<String>,
+    /// Apply explicit filter rule directives (`DEFAULT RULE IS INCLUDE|EXCLUDE`, `INCLUDE <pattern>`, `EXCLUDE <pattern>`, `ORDER <n> INCLUDE|EXCLUDE <pattern>`). Repeat `--rule` in evaluation order.
+    #[facet(args::named, default)]
+    pub rule: Vec<String>,
+    /// Load explicit filter rule directives from one or more plain-text files (use `-` to read UTF-8 rules from stdin).
+    #[facet(args::named, default)]
+    pub rules_file: Vec<String>,
+    /// Drive letter pattern to match drives whose cached MFTs will be queried (e.g., "*", "C", "CD", "C,D"). Compatibility alias: `--drive`.
+    /// Unscoped wildcard queries warn and skip drives without an index; explicit drive letters require indexes.
+    #[facet(args::named, args::alias = "drive", default)]
+    pub drive_letter_pattern: DriveLetterPattern,
+    /// Maximum number of results to show
+    #[facet(args::named, default)]
+    pub limit: QueryLimit,
+    /// Include paths that contain one or more deleted MFT entries
+    #[facet(args::named, default)]
+    pub include_deleted: bool,
+    /// Show only paths that contain one or more deleted MFT entries
+    #[facet(args::named, default)]
+    pub only_deleted: bool,
+    /// Include paths filtered out by explicit `--rule` or `--rules-file` filter rules
+    #[facet(args::named, default)]
+    pub show_filtered: bool,
+    /// Show only paths filtered out by explicit `--rule` or `--rules-file` filter rules
+    #[facet(args::named, default)]
+    pub only_filtered: bool,
     /// Output density mode
     #[facet(args::named, default)]
     pub density: QueryResultsOutputDensity,
@@ -45,7 +85,7 @@ impl QueryArgs {
     /// Create a new `QueryArgs` with the given query pattern and all other options at their defaults.
     pub fn new(pattern: impl Into<String>) -> Self {
         Self {
-            plan: QueryPlan::new(pattern),
+            query: vec![pattern.into()],
             ..Default::default()
         }
     }
@@ -54,10 +94,11 @@ impl QueryArgs {
     ///
     /// # Errors
     ///
-    /// Returns an error if the query is empty, machine cache cannot be retrieved,
-    /// drive letters cannot be resolved, the query scope cannot be canonicalized,
-    /// reading/parsing index files fails, writing output fails, or execution is cancelled.
-    #[instrument(level = "info", skip_all, fields(query = ?self.plan.query, query_scope = ?self.plan.r#in, profile = ?self.plan.profile, limit = ?self.plan.limit, include_deleted = self.plan.include_deleted, only_deleted = self.plan.only_deleted, show_filtered = self.plan.show_filtered, only_filtered = self.plan.only_filtered, density = ?self.density))]
+    /// Returns an error if the query or explicit filter rules are invalid,
+    /// machine cache cannot be retrieved, drive letters cannot be resolved,
+    /// the query scope cannot be canonicalized, reading/parsing index files
+    /// fails, writing output fails, or execution is cancelled.
+    #[instrument(level = "info", skip_all, fields(query = ?self.query, query_scope = ?self.r#in, rule_count = self.rule.len(), rules_file_count = self.rules_file.len(), limit = ?self.limit, include_deleted = self.include_deleted, only_deleted = self.only_deleted, show_filtered = self.show_filtered, only_filtered = self.only_filtered, density = ?self.density))]
     pub fn invoke_and_print(self, cancellation_scope: &CancellationScope) -> eyre::Result<()> {
         let stdout = std::io::stdout();
         let stdout_is_terminal = stdout.is_terminal();
@@ -90,10 +131,10 @@ impl QueryArgs {
     {
         cancellation_scope.bail_if_cancelled()?;
         let colorize = stdout_is_terminal
-            && (self.plan.include_deleted
-                || self.plan.only_deleted
-                || self.plan.show_filtered
-                || self.plan.only_filtered);
+            && (self.include_deleted
+                || self.only_deleted
+                || self.show_filtered
+                || self.only_filtered);
         let use_columns = match self.density {
             QueryResultsOutputDensity::Auto => stdout_is_terminal,
             QueryResultsOutputDensity::Lines => false,
@@ -114,7 +155,7 @@ impl QueryArgs {
             return Ok(());
         }
 
-        let limit = self.plan.limit.get();
+        let limit = self.limit.get();
         let mut results = Vec::new();
         let mut collect_row = |row: QueryResultRow| {
             cancellation_scope.bail_if_cancelled()?;
@@ -143,21 +184,44 @@ impl QueryArgs {
         Ok(())
     }
 
-    /// Emit warnings for any potentially unintentional query patterns and return an error if the query is empty.
+    /// Build a resolved, transport-ready [`QueryPlan`] from these CLI arguments.
+    ///
+    /// Rule files (`--rules-file`, including `-` for stdin) and relative patterns
+    /// (`--rule`) are loaded and resolved on the client side before execution so
+    /// local and daemon queries share identical semantics and the daemon never
+    /// opens client-supplied files.
     ///
     /// # Errors
     ///
-    /// Returns an error if the query is empty
-    pub fn check_query(&self) -> eyre::Result<()> {
-        if self.plan.query.is_empty() {
-            eyre::bail!("query must not be empty");
-        }
-        for (index, group) in self.plan.query.groups().iter().enumerate() {
-            if group.is_empty() {
-                eyre::bail!("query argument {index} is empty; pass a non-empty query string");
-            }
+    /// Returns an error if query syntax is invalid, any `--rules-file` cannot be
+    /// read, `-` is passed more than once, or any filter rule is invalid or
+    /// contradictory.
+    pub fn to_query_plan(&self) -> eyre::Result<QueryPlan> {
+        let current_dir = if self.rules_file.is_empty() && self.rule.is_empty() {
+            None
+        } else {
+            Some(std::env::current_dir()?)
+        };
+        self.build_query_plan(current_dir.as_deref(), || {
+            let mut contents = String::new();
+            std::io::stdin().read_to_string(&mut contents)?;
+            Ok(contents)
+        })
+    }
+
+    fn build_query_plan(
+        &self,
+        current_dir: Option<&Path>,
+        mut read_stdin: impl FnMut() -> eyre::Result<String>,
+    ) -> eyre::Result<QueryPlan> {
+        let query = if self.query.is_empty() {
+            QueryString::default()
+        } else {
+            QueryString::parse_inputs(&self.query)?
+        };
+        for (index, group) in query.groups().iter().enumerate() {
             for (rule_index, rule) in group.rules.iter().enumerate() {
-                if rule.is_empty() {
+                if rule.is_whitespace_only() {
                     // Preserve whitespace-only queries because whitespace can be an
                     // intentional path-name search. Warn because it is commonly accidental.
                     tracing::warn!(
@@ -169,21 +233,72 @@ impl QueryArgs {
                 }
             }
         }
-        Ok(())
+
+        let mut filter_rules = Vec::new();
+        if !self.rules_file.is_empty() || !self.rule.is_empty() {
+            let base_dir = current_dir.ok_or_else(|| {
+                eyre::eyre!("current directory is required to resolve filter rules")
+            })?;
+            let mut saw_stdin = false;
+            for rules_file in &self.rules_file {
+                let trimmed = rules_file.trim();
+                ensure!(!trimmed.is_empty(), "--rules-file must not be empty");
+                if trimmed == "-" {
+                    ensure!(
+                        !saw_stdin,
+                        "`--rules-file -` cannot be specified more than once"
+                    );
+                    saw_stdin = true;
+                    let contents = read_stdin()?;
+                    filter_rules.extend(QueryFilterRuleLine::parse_lines_resolved(
+                        &contents, base_dir, "<stdin>",
+                    )?);
+                } else {
+                    filter_rules.extend(QueryFilterRuleLine::load_file_resolved(
+                        Path::new(trimmed),
+                        base_dir,
+                    )?);
+                }
+            }
+            for (index, raw_rule) in self.rule.iter().enumerate() {
+                let source_label = format!("--rule #{}", index + 1);
+                filter_rules.push(QueryFilterRuleLine::parse_resolved(
+                    raw_rule,
+                    base_dir,
+                    &source_label,
+                )?);
+            }
+            // Validate conflicting defaults and glob syntax eagerly before
+            // touching drive indexes or starting daemon RPC.
+            let _ = QueryFilterRules::compile(&filter_rules)?;
+        }
+
+        Ok(QueryPlan {
+            query,
+            r#in: self.r#in.clone(),
+            filter_rules,
+            drive_letter_pattern: self.drive_letter_pattern.clone(),
+            limit: self.limit,
+            include_deleted: self.include_deleted,
+            only_deleted: self.only_deleted,
+            show_filtered: self.show_filtered,
+            only_filtered: self.only_filtered,
+        })
     }
 
     /// # Errors
     ///
-    /// Returns an error if the query is empty or invalid, drive letters cannot be resolved,
-    /// the daemon transport fails, the machine cache is unavailable, the query scope cannot
-    /// be canonicalized, or if daemon/disk-backed index reads fail.
+    /// Returns an error if the query or explicit filter rules are invalid, drive
+    /// letters cannot be resolved, the daemon transport fails, the machine cache
+    /// is unavailable, the query scope cannot be canonicalized, or if
+    /// daemon/disk-backed index reads fail.
     pub fn visit_rows(
         &self,
         cancellation_scope: &CancellationScope,
         visit: impl FnMut(QueryResultRow) -> eyre::Result<ControlFlow<(), ()>>,
     ) -> eyre::Result<()> {
-        self.prepare_runtime()?
-            .visit_rows(self.plan.clone(), cancellation_scope, visit)
+        let (runtime, plan) = self.prepare_execution()?;
+        runtime.visit_rows(plan, cancellation_scope, visit)
     }
 
     fn runtime(&self) -> QueryRuntime {
@@ -196,17 +311,16 @@ impl QueryArgs {
 
     /// # Errors
     ///
-    /// Returns an error if the query is empty, daemon flags conflict, or the
-    /// selected profile is not allowed for the current query.
-    pub fn prepare_runtime(&self) -> eyre::Result<QueryRuntime> {
+    /// Returns an error if daemon flags conflict, query inputs are invalid, or
+    /// explicit filter rules fail to load or compile.
+    pub fn prepare_execution(&self) -> eyre::Result<(QueryRuntime, QueryPlan)> {
         debug!("Running query with args: {:?}", self);
-        self.check_query()?;
         ensure!(
             !(self.daemon && self.no_daemon),
             "`--daemon` and `--no-daemon` cannot be used together"
         );
-        self.plan.ensure_selected_profile_allowed()?;
-        Ok(self.runtime())
+        let plan = self.to_query_plan()?;
+        Ok((self.runtime(), plan))
     }
 }
 
@@ -217,8 +331,10 @@ mod tests {
     use crate::cancellation::CancellationToken;
     use crate::domain::DriveLetter;
     use crate::presentation::ResultListPresentation;
+    use crate::query::QueryFilterRules;
     use crate::query::QueryPlan;
     use crate::query::QueryResultRow;
+    use crate::query::QueryRule;
     use crate::query::QueryRuntime;
     use crate::query::QuerySession;
     use crate::search_index::SearchIndexHeader;
@@ -228,6 +344,7 @@ mod tests {
     use std::io;
     use std::io::Write;
     use std::ops::ControlFlow;
+    use std::path::Path;
     use teamy_cancellation::CancellationErrorExt;
     use uom::si::information::byte;
     use uom::si::usize::Information;
@@ -294,6 +411,61 @@ mod tests {
     }
 
     #[test]
+    fn empty_positional_query_defaults_to_match_all() -> eyre::Result<()> {
+        let plan = QueryArgs::default().to_query_plan()?;
+        assert_eq!(plan.query.groups.len(), 1);
+        assert_eq!(plan.query.groups[0].rules, vec![QueryRule::MatchAll]);
+        Ok(())
+    }
+
+    #[test]
+    fn query_args_resolves_rules_file_stdin_and_inline_rules_in_order() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let rules_dir = temp_dir.path().join("project");
+        std::fs::create_dir_all(&rules_dir)?;
+        let rules_file = rules_dir.join("base.rules");
+        std::fs::write(&rules_file, "DEFAULT RULE IS EXCLUDE\nINCLUDE .\n")?;
+
+        let args = QueryArgs {
+            query: vec![String::from("src"), String::from(".rs>")],
+            rules_file: vec![rules_file.display().to_string(), String::from("-")],
+            rule: vec![String::from(r"EXCLUDE **\target\**")],
+            ..Default::default()
+        };
+        let plan = args.build_query_plan(Some(temp_dir.path()), || {
+            Ok(String::from("# from stdin\nEXCLUDE secret\n"))
+        })?;
+        let compiled = QueryFilterRules::compile(&plan.filter_rules)?
+            .expect("explicit filter rules should compile");
+
+        assert!(plan.query.matches(r"src\main.rs"));
+        assert!(!plan.query.matches(r"src\main.txt"));
+        assert!(!compiled.is_filtered_path(&rules_dir.join("src").join("lib.rs")));
+        assert!(compiled.is_filtered_path(&temp_dir.path().join("outside.rs")));
+        assert!(compiled.is_filtered_path(&temp_dir.path().join("secret").join("key.rs")));
+        assert!(compiled.is_filtered_path(Path::new(r"G:\other\target\debug\lib.rs")));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_stdin_rules_file_is_rejected() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let args = QueryArgs {
+            rules_file: vec![String::from("-"), String::from("-")],
+            ..QueryArgs::new("Cargo.toml")
+        };
+        let error = args
+            .build_query_plan(Some(temp_dir.path()), || Ok(String::new()))
+            .expect_err("duplicate stdin rules file should be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("`--rules-file -` cannot be specified more than once")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn conflicting_daemon_flags_fail_before_runtime_access() {
         let args = QueryArgs {
             daemon: true,
@@ -302,7 +474,7 @@ mod tests {
         };
 
         let error = args
-            .prepare_runtime()
+            .prepare_execution()
             .expect_err("conflicting daemon flags should fail early");
 
         assert!(
@@ -345,7 +517,7 @@ mod tests {
         };
 
         let error = args
-            .prepare_runtime()
+            .prepare_execution()
             .expect_err("conflicting daemon flags should fail early");
 
         assert!(
@@ -541,9 +713,9 @@ mod tests {
             ..QueryPlan::new(".rs")
         };
         let args = QueryArgs {
-            plan: plan.clone(),
+            drive_letter_pattern: DriveLetterPattern(String::from("C")),
             density: QueryResultsOutputDensity::Lines,
-            ..Default::default()
+            ..QueryArgs::new(".rs")
         };
         let token = CancellationToken::new();
         let mut writer = CancelAfterFirstNewlineWriter::new(token.clone());

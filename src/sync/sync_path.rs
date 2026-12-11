@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn recursive_sync_requires_directory_path() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
-        let file_path = temp_dir.path().join("filters.teamy_mft_rules");
+        let file_path = temp_dir.path().join("filters.txt");
         std::fs::write(&file_path, "content")?;
         let file_path = dunce::canonicalize(&file_path)?;
 

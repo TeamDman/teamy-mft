@@ -20,13 +20,13 @@ use std::io::Write;
 use std::path::PathBuf;
 use teamy_cancellation::CancellableWriter;
 use teamy_mft::cancellation::install_ctrlc_handler;
-use teamy_mft::cli::command::query::QueryArgs;
 use teamy_mft::cli::global_args::GlobalArgs;
 use teamy_mft::logging_init::LogSource;
 use teamy_mft::logging_init::init_logging;
 use teamy_mft::query::ControlFlow;
 use teamy_mft::query::QueryPlan;
 use teamy_mft::query::QueryRule;
+use teamy_mft::query::QueryRuntime;
 use teamy_mft::windows_utils::elevation::is_elevated;
 
 const NO_EXTENSION: &str = "(no extension)";
@@ -53,16 +53,12 @@ fn main() -> eyre::Result<()> {
 
         let mut plan = QueryPlan::single_rule(QueryRule::MatchAll);
         plan.r#in = vec![scope.to_string_lossy().into_owned()];
-        let args = QueryArgs {
-            plan,
-            ..Default::default()
-        };
 
         let mut raw_counts = BTreeMap::<String, usize>::new();
         let mut total_files = 0_usize;
 
         let start = std::time::Instant::now();
-        args.visit_rows(&cancellation_token, |row| {
+        QueryRuntime::published_index_only().visit_rows(plan, &cancellation_token, |row| {
             let path = row.path.as_path();
             if !path.is_file() {
                 return Ok(ControlFlow::Continue(()));

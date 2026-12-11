@@ -16,9 +16,11 @@ mod tests {
     use super::*;
     use daemon::*;
     use facet::Facet;
+    use query::QueryFilterRuleLine;
     use query::QueryLimit;
     use query::QueryPlan;
     use query::QueryResultRow;
+    use query::RuleDirective;
     use std::time::Duration;
     use teamy_mft::domain::DriveLetter;
 
@@ -41,6 +43,8 @@ mod tests {
         );
         for (name, shape) in [
             ("QueryPlan", QueryPlan::SHAPE),
+            ("QueryFilterRuleLine", QueryFilterRuleLine::SHAPE),
+            ("RuleDirective", RuleDirective::SHAPE),
             ("QueryLimit", QueryLimit::SHAPE),
             (
                 "FacetSafeNonZeroUsizeOption",
@@ -184,7 +188,16 @@ mod tests {
         let mut plan = QueryPlan::new("<CACHEDIR.TAG>");
         plan.limit = 42.into();
         plan.r#in = vec![r"C:\qualified".into()];
-        plan.profile = Some("integration".into());
+        plan.filter_rules = vec![
+            QueryFilterRuleLine {
+                order: None,
+                directive: RuleDirective::DefaultInclude,
+            },
+            QueryFilterRuleLine {
+                order: Some(10),
+                directive: RuleDirective::Exclude(r"C:\qualified\CACHEDIR.TAG".into()),
+            },
+        ];
         plan
     }
 

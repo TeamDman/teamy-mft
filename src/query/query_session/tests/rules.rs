@@ -1,21 +1,23 @@
 use super::*;
+use crate::query::QueryFilterRuleLine;
 
 #[test]
-fn wildcard_query_ignores_inactive_orphaned_git_root_rules() -> eyre::Result<()> {
+fn wildcard_query_ignores_stray_rule_files_on_disk() -> eyre::Result<()> {
     let temp = tempfile::tempdir()?;
-    let review_config = temp.path().join("staged-review").join(".config");
-    std::fs::create_dir_all(&review_config)?;
-    let rule_path = review_config.join("sample.teamy-mft.teamy_mft_rules");
-    std::fs::write(
-        &rule_path,
-        "DEFAULT RULE IS EXCLUDE\n\nORDER 2 INCLUDE {GIT_ROOT}\n",
-    )?;
+    let bad_rule_path = temp.path().join("broken.teamy_mft_rules");
+    std::fs::write(&bad_rule_path, [0xff, 0xfe])?;
+    let exclude_all_path = temp.path().join("sample.teamy_mft_rules");
+    std::fs::write(&exclude_all_path, "DEFAULT RULE IS EXCLUDE\n")?;
     write_drive_index(
         &temp,
         DriveLetter::C,
         &[
             SearchIndexPathRow {
-                path: rule_path.to_string_lossy().into_owned().into(),
+                path: bad_rule_path.to_string_lossy().into_owned().into(),
+                has_deleted_entries: false,
+            },
+            SearchIndexPathRow {
+                path: exclude_all_path.to_string_lossy().into_owned().into(),
                 has_deleted_entries: false,
             },
             SearchIndexPathRow {
@@ -44,104 +46,83 @@ fn wildcard_query_ignores_inactive_orphaned_git_root_rules() -> eyre::Result<()>
 }
 
 #[test]
-fn wildcard_query_ignores_inactive_profile_syntax_errors() -> eyre::Result<()> {
+fn explicit_filter_rules_control_visibility_in_published_session() -> eyre::Result<()> {
     let temp = tempfile::tempdir()?;
-    let rule_path = temp.path().join("broken.teamy-mft.teamy_mft_rules");
-    std::fs::write(&rule_path, "THIS IS NOT A RULE\n")?;
     write_drive_index(
         &temp,
         DriveLetter::C,
         &[
             SearchIndexPathRow {
-                path: rule_path.to_string_lossy().into_owned().into(),
+                path: r"C:\Repos\alpha\src\main.rs".into(),
                 has_deleted_entries: false,
             },
             SearchIndexPathRow {
-                path: r"C:\Recipes\hotsauce.txt".into(),
+                path: r"C:\Repos\alpha\target\debug\main.rs".into(),
                 has_deleted_entries: false,
             },
         ],
     )?;
-    let rows =
-        collect_selected_fixture_paths(&temp, &QueryPlan::new("hotsauce"), vec![DriveLetter::C])?;
-    assert_eq!(rows, [r"C:\Recipes\hotsauce.txt"]);
-    Ok(())
-}
 
-#[test]
-fn wildcard_query_ignores_inactive_profile_invalid_utf8() -> eyre::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let rule_path = temp.path().join("broken.teamy-mft.teamy_mft_rules");
-    std::fs::write(&rule_path, [0xff, 0xfe])?;
-    write_drive_index(
+    let filter_rules = vec![QueryFilterRuleLine::parse(r"EXCLUDE **\target\**")?];
+    let default_rows = collect_selected_fixture_paths(
         &temp,
-        DriveLetter::C,
-        &[
-            SearchIndexPathRow {
-                path: rule_path.to_string_lossy().into_owned().into(),
-                has_deleted_entries: false,
-            },
-            SearchIndexPathRow {
-                path: r"C:\Recipes\hotsauce.txt".into(),
-                has_deleted_entries: false,
-            },
-        ],
+        &QueryPlan {
+            filter_rules: filter_rules.clone(),
+            ..QueryPlan::new(".rs>")
+        },
+        vec![DriveLetter::C],
     )?;
-    let rows =
-        collect_selected_fixture_paths(&temp, &QueryPlan::new("hotsauce"), vec![DriveLetter::C])?;
-    assert_eq!(rows, [r"C:\Recipes\hotsauce.txt"]);
+    assert_eq!(default_rows, [r"C:\Repos\alpha\src\main.rs"]);
+
+    let only_filtered_rows = collect_selected_fixture_paths(
+        &temp,
+        &QueryPlan {
+            filter_rules: filter_rules.clone(),
+            only_filtered: true,
+            ..QueryPlan::new(".rs>")
+        },
+        vec![DriveLetter::C],
+    )?;
+    assert_eq!(only_filtered_rows, [r"C:\Repos\alpha\target\debug\main.rs"]);
+
+    let show_filtered_rows = collect_selected_fixture_paths(
+        &temp,
+        &QueryPlan {
+            filter_rules,
+            show_filtered: true,
+            ..QueryPlan::new(".rs>")
+        },
+        vec![DriveLetter::C],
+    )?;
+    assert_eq!(
+        show_filtered_rows,
+        [
+            r"C:\Repos\alpha\src\main.rs",
+            r"C:\Repos\alpha\target\debug\main.rs",
+        ]
+    );
     Ok(())
 }
 
 #[test]
-fn selected_orphaned_git_root_rules_keep_their_error() -> eyre::Result<()> {
+fn invalid_explicit_filter_rules_keep_their_error() -> eyre::Result<()> {
     let temp = tempfile::tempdir()?;
-    let rule_path = temp.path().join("sample.teamy-mft.teamy_mft_rules");
-    std::fs::write(
-        &rule_path,
-        "DEFAULT RULE IS EXCLUDE\n\nORDER 2 INCLUDE {GIT_ROOT}\n",
-    )?;
     write_drive_index(
         &temp,
         DriveLetter::C,
         &[SearchIndexPathRow {
-            path: rule_path.to_string_lossy().into_owned().into(),
+            path: r"C:\Recipes\hotsauce.txt".into(),
             has_deleted_entries: false,
         }],
     )?;
     let plan = QueryPlan {
-        profile: Some("teamy-mft".into()),
-        ..QueryPlan::new("20181226_145513.jpg")
+        filter_rules: vec![QueryFilterRuleLine::parse("INCLUDE [")?],
+        ..QueryPlan::new("hotsauce")
     };
     let error = collect_selected_fixture_paths(&temp, &plan, vec![DriveLetter::C])
-        .expect_err("selected invalid rules must still fail the query");
+        .expect_err("invalid explicit filter rules must fail the query");
     let report = format!("{error:#}");
-    assert!(report.contains("uses {GIT_ROOT} but no enclosing git root was found"));
-    assert!(report.contains("sample.teamy-mft.teamy_mft_rules:3"));
-    assert!(!report.contains("Fast query requires"), "{report}");
-    assert!(!report.contains("Run `"), "{report}");
-    Ok(())
-}
-
-#[test]
-fn global_orphaned_git_root_rules_keep_their_error() -> eyre::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let rule_path = temp.path().join("sample.teamy_mft_rules");
-    std::fs::write(&rule_path, "INCLUDE {GIT_ROOT}\n")?;
-    write_drive_index(
-        &temp,
-        DriveLetter::C,
-        &[SearchIndexPathRow {
-            path: rule_path.to_string_lossy().into_owned().into(),
-            has_deleted_entries: false,
-        }],
-    )?;
-    let error =
-        collect_selected_fixture_paths(&temp, &QueryPlan::new("hotsauce"), vec![DriveLetter::C])
-            .expect_err("invalid global rules must still fail the default query");
-    let report = format!("{error:#}");
-    assert!(report.contains("uses {GIT_ROOT} but no enclosing git root was found"));
-    assert!(report.contains("sample.teamy_mft_rules:1"));
+    assert!(report.contains("invalid glob pattern"), "{report}");
     assert!(!report.contains("Fast query requires"), "{report}");
     assert!(!report.contains("Run `"), "{report}");
     Ok(())

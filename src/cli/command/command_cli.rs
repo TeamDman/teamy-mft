@@ -2,10 +2,8 @@ use crate::cli::command::fsutil::FsutilArgs;
 use crate::cli::command::install::InstallArgs;
 use crate::cli::command::list_paths::ListPathsArgs;
 use crate::cli::command::r#move::MoveArgs;
-use crate::cli::command::profile::ProfileArgs;
 use crate::cli::command::protection::ProtectionArgs;
 use crate::cli::command::query::QueryArgs;
-use crate::cli::command::rules::RuleArgs;
 use crate::cli::command::service::ServiceArgs;
 use crate::cli::command::status::StatusArgs;
 use crate::cli::command::sync::SyncArgs;
@@ -34,12 +32,6 @@ pub enum Command {
     /// Move one file and automatically refresh the published overlay for the old and new paths
     #[facet(args::alias = "mv")]
     Move(MoveArgs),
-    /// Manage discovered `.teamy_mft_rules` profile rules used to filter query results
-    #[facet(args::alias = "rules")]
-    Rule(RuleArgs),
-    /// Manage query rule profiles discovered from `.teamy_mft_rules` files
-    #[facet(args::alias = "profiles")]
-    Profile(ProfileArgs),
     /// Toggle machine cache ACL protection for development workflows
     Protection(ProtectionArgs),
     /// Native Windows filesystem utilities used by teamy-mft
@@ -76,8 +68,6 @@ impl Command {
             Command::Uninstall(args) => args.invoke(console_pid, &cancellation_scope),
             Command::ListPaths(args) => args.invoke(&cancellation_scope),
             Command::Move(args) => args.invoke(&cancellation_scope),
-            Command::Rule(args) => args.invoke(&cancellation_scope),
-            Command::Profile(args) => args.invoke(&cancellation_scope),
             Command::Protection(args) => args.invoke(console_pid, &cancellation_scope),
             Command::Fsutil(args) => args.invoke(console_pid, &cancellation_scope),
             Command::Status(args) => args.invoke(&cancellation_scope),

@@ -14,26 +14,22 @@
 use std::io::Write;
 use teamy_cancellation::CancellableWriter;
 use teamy_mft::cancellation::install_ctrlc_handler;
-use teamy_mft::cli::command::query::QueryArgs;
 use teamy_mft::query::ControlFlow;
 use teamy_mft::query::QueryNeedle;
 use teamy_mft::query::QueryPlan;
 use teamy_mft::query::QueryRule;
+use teamy_mft::query::QueryRuntime;
 
 fn main() -> eyre::Result<()> {
     color_eyre::install()?;
     let cancel = install_ctrlc_handler()?;
 
     cancel.with_scope(|cancel| {
-        let query = QueryArgs {
-            plan: QueryPlan::single_rule(QueryRule::EqualsCaseInsensitive(QueryNeedle::new(
-                ".git",
-            ))),
-            ..Default::default()
-        };
+        let plan =
+            QueryPlan::single_rule(QueryRule::EqualsCaseInsensitive(QueryNeedle::new(".git")));
         let mut stdout = std::io::stdout().lock();
         let mut writer = CancellableWriter::new(&mut stdout, &cancel);
-        query.visit_rows(&cancel, |row| {
+        QueryRuntime::published_index_only().visit_rows(plan, &cancel, |row| {
             // path is the .git dir; print its parent (the repo root)
             if let Some(repo_root) = row.parent() {
                 writeln!(writer, "{}", repo_root.display())?;

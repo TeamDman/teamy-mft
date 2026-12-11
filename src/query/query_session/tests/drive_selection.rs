@@ -112,7 +112,7 @@ fn wildcard_query_does_not_skip_corrupt_or_nonfile_indexes() -> eyre::Result<()>
 }
 
 #[test]
-fn wildcard_query_does_not_hide_corrupt_overlay_or_invalid_profile() -> eyre::Result<()> {
+fn wildcard_query_does_not_hide_corrupt_overlay_or_invalid_filter_rule() -> eyre::Result<()> {
     let temp = tempfile::tempdir()?;
     write_drive_index(
         &temp,
@@ -133,10 +133,10 @@ fn wildcard_query_does_not_hide_corrupt_overlay_or_invalid_profile() -> eyre::Re
     )
     .expect_err("corrupt overlays should fail wildcard queries");
     let plan = QueryPlan {
-        profile: Some("undiscovered-profile".into()),
+        filter_rules: vec![crate::query::QueryFilterRuleLine::parse("INCLUDE [")?],
         ..QueryPlan::new("Cargo.toml")
     };
     let _error = collect_selected_fixture_paths(&temp, &plan, vec![DriveLetter::L])
-        .expect_err("undiscovered profiles should fail wildcard queries");
+        .expect_err("invalid explicit filter rules should fail wildcard queries");
     Ok(())
 }

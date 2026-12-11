@@ -2,12 +2,12 @@ use crate::query::MatchingRowIndices;
 use crate::query::QueryGroup;
 use crate::query::QueryRule;
 use facet::Facet;
-use figue::{self as args};
+use std::fmt::Display;
+use std::str::FromStr;
 
-#[derive(Debug, Clone, PartialEq, Facet)]
+#[derive(Debug, Clone, PartialEq, Eq, Facet)]
 pub struct QueryString {
-    /// Fast query groups. Each positional argument is `OR`ed; whitespace-delimited terms within one argument are `AND`ed.
-    #[facet(args::positional, default = QueryString::default().groups)]
+    /// Fast query groups (`OR` of `AND` groups).
     pub groups: Vec<QueryGroup>,
 }
 impl Default for QueryString {
@@ -25,27 +25,56 @@ impl QueryString {
     }
     /// Build a query string from CLI positional inputs.
     ///
-    /// Each positional argument is treated as an `OR` group, and `|` inside any
-    /// positional argument is normalized into the same `OR` grouping model.
+    /// Positional arguments and whitespace-separated terms are `AND`ed within the
+    /// active group. `|` separates `OR` groups both inside one argument and as a
+    /// standalone argument (`AND` binds tighter than `OR`).
     ///
     /// # Errors
     ///
-    /// Returns an error if no non-empty query groups are present after parsing,
-    /// or if any raw query input contains Windows-invalid path characters that
-    /// are not part of the recognized query syntax.
+    /// Returns an error if any positional input is empty, if no non-empty query
+    /// groups are present after parsing, or if any raw query input contains
+    /// Windows-invalid path characters that are not part of the recognized query
+    /// syntax.
     pub fn parse_inputs(query_inputs: &[String]) -> eyre::Result<Self> {
-        for query_input in query_inputs {
+        for (index, query_input) in query_inputs.iter().enumerate() {
+            if query_input.is_empty() {
+                eyre::bail!("query argument {index} is empty; pass a non-empty query string");
+            }
             validate_query_input(query_input)?;
         }
 
         let mut groups = Vec::new();
-        for raw_group in query_inputs
-            .iter()
-            .flat_map(|query_input| query_input.split('|'))
-        {
-            if let Some(group) = QueryGroup::parse(raw_group)? {
-                groups.push(group);
+        let mut current_rules = Vec::new();
+
+        for query_input in query_inputs {
+            if !query_input.contains('|') {
+                if query_input.trim().is_empty() {
+                    current_rules.push(QueryRule::from_str(query_input)?);
+                } else if let Some(group) = QueryGroup::parse(query_input)? {
+                    current_rules.extend(group.rules);
+                }
+                continue;
             }
+
+            for (segment_index, raw_segment) in query_input.split('|').enumerate() {
+                if segment_index > 0 && !current_rules.is_empty() {
+                    groups.push(QueryGroup {
+                        rules: std::mem::take(&mut current_rules),
+                    });
+                }
+                let trimmed = raw_segment.trim();
+                if !trimmed.is_empty()
+                    && let Some(group) = QueryGroup::parse(trimmed)?
+                {
+                    current_rules.extend(group.rules);
+                }
+            }
+        }
+
+        if !current_rules.is_empty() {
+            groups.push(QueryGroup {
+                rules: current_rules,
+            });
         }
 
         if groups.is_empty() {
@@ -63,11 +92,6 @@ impl QueryString {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
-    }
-
-    #[must_use]
-    pub fn to_inputs(&self) -> Vec<String> {
-        self.groups.iter().map(ToString::to_string).collect()
     }
 
     #[must_use]
@@ -122,29 +146,15 @@ impl QueryString {
     }
 }
 
-impl From<QueryString> for Vec<String> {
-    fn from(value: QueryString) -> Self {
-        value.to_inputs()
-    }
-}
-
-impl From<&QueryString> for Vec<String> {
-    fn from(value: &QueryString) -> Self {
-        value.to_inputs()
-    }
-}
-
-impl<'a> arbitrary::Arbitrary<'a> for QueryString {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let groups = Vec::<QueryGroup>::arbitrary(u)?;
-        if groups.is_empty() {
-            return Ok(Self::default());
+impl Display for QueryString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, group) in self.groups.iter().enumerate() {
+            if index > 0 {
+                write!(f, " | ")?;
+            }
+            write!(f, "{group}")?;
         }
-        Ok(Self { groups })
-    }
-
-    fn size_hint(depth: usize) -> (usize, Option<usize>) {
-        Vec::<QueryGroup>::size_hint(depth)
+        Ok(())
     }
 }
 

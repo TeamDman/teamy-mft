@@ -159,28 +159,26 @@ fn live_query_returns_request_invalid_for_unresolvable_scope() -> eyre::Result<(
 
 #[cfg(windows)]
 #[test]
-fn live_query_returns_degraded_for_invalid_discovered_rule_file() -> eyre::Result<()> {
+fn live_query_returns_request_invalid_for_invalid_explicit_filter_rule() -> eyre::Result<()> {
     CancellationToken::new().with_scope(|scope| {
         let cache_dir = tempfile::tempdir()?;
         let drive_letter = drive_letter_from_path(cache_dir.path());
-        let bad_rules_path = cache_dir.path().join("broken.teamy_mft_rules");
-        std::fs::write(&bad_rules_path, "THIS IS NOT A VALID RULE\n")?;
-
-        let mut state = state_from_graph(
-            cache_dir.path(),
-            drive_letter,
-            base_graph(),
-            &[bad_rules_path.as_path()],
-        );
+        let mut state = state_from_graph(cache_dir.path(), drive_letter, base_graph(), &[]);
 
         let error = state
-            .query(&QueryPlan::new("alpha"), &scope)
-            .expect_err("invalid discovered rules should degrade live query");
+            .query(
+                &QueryPlan {
+                    filter_rules: vec![crate::query::QueryFilterRuleLine::parse("INCLUDE [")?],
+                    ..QueryPlan::new("alpha")
+                },
+                &scope,
+            )
+            .expect_err("invalid explicit filter rules should be rejected as invalid request");
 
-        assert_eq!(error.kind, MachineErrorKind::Degraded);
+        assert_eq!(error.kind, MachineErrorKind::RequestInvalid);
         assert!(
-            error.message.contains("unsupported rule syntax"),
-            "unexpected degraded message: {}",
+            error.message.contains("invalid glob pattern"),
+            "unexpected invalid request message: {}",
             error.message
         );
         Ok(())
@@ -269,8 +267,9 @@ fn live_query_preserves_exact_file_scope_filtering_against_canonical_paths() -> 
 fn live_query_preserves_filtered_row_semantics() -> eyre::Result<()> {
     CancellationToken::new().with_scope(|scope| {
         let cache_dir = tempfile::tempdir()?;
-        let rules_path = cache_dir.path().join("sample.teamy_mft_rules");
-        std::fs::write(&rules_path, "EXCLUDE C:\\filtered_music.txt\n")?;
+        let filter_rules = vec![crate::query::QueryFilterRuleLine::parse(
+            r"EXCLUDE C:\filtered_music.txt",
+        )?];
 
         let mut graph = base_graph();
         graph.reconcile_record(
@@ -296,16 +295,17 @@ fn live_query_preserves_filtered_row_semantics() -> eyre::Result<()> {
             },
         )?;
 
-        let mut state = state_from_graph(
-            cache_dir.path(),
-            DriveLetter::C,
-            graph,
-            &[rules_path.as_path()],
-        );
+        let mut state = state_from_graph(cache_dir.path(), DriveLetter::C, graph, &[]);
         let cancel = scope.clone();
 
         let default_rows = state
-            .query(&QueryPlan::new("music"), &cancel)
+            .query(
+                &QueryPlan {
+                    filter_rules: filter_rules.clone(),
+                    ..QueryPlan::new("music")
+                },
+                &cancel,
+            )
             .map_err(|error| eyre::eyre!(error.message.clone()))?;
         assert_eq!(
             default_rows
@@ -319,6 +319,7 @@ fn live_query_preserves_filtered_row_semantics() -> eyre::Result<()> {
         let show_filtered_rows = state
             .query(
                 &QueryPlan {
+                    filter_rules: filter_rules.clone(),
                     show_filtered: true,
                     ..QueryPlan::new("music")
                 },
@@ -339,6 +340,7 @@ fn live_query_preserves_filtered_row_semantics() -> eyre::Result<()> {
         let only_filtered_rows = state
             .query(
                 &QueryPlan {
+                    filter_rules,
                     only_filtered: true,
                     ..QueryPlan::new("music")
                 },

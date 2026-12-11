@@ -22,11 +22,12 @@ pub struct QueryRowFilter {
 impl QueryRowFilter {
     /// # Errors
     ///
-    /// Returns an error if the query scope cannot be canonicalized.
-    pub fn new(request: &QueryPlan, filter_rules: Option<QueryFilterRules>) -> eyre::Result<Self> {
+    /// Returns an error if the query scope cannot be canonicalized or if any
+    /// explicit filter rule is invalid or conflicting.
+    pub fn new(request: &QueryPlan) -> eyre::Result<Self> {
         Ok(Self {
             scopes: resolve_query_scopes(&request.r#in)?,
-            filter_rules,
+            filter_rules: QueryFilterRules::compile(&request.filter_rules)?,
             include_deleted: request.include_deleted,
             only_deleted: request.only_deleted,
             show_filtered: request.show_filtered,
@@ -84,6 +85,7 @@ impl QueryRowFilter {
 mod tests {
     use super::QueryRowFilter;
     use crate::query::Pathlike;
+    use crate::query::QueryFilterRuleLine;
     use crate::query::QueryPlan;
     use crate::query::QueryResultRow;
 
@@ -101,7 +103,7 @@ mod tests {
 
     #[test]
     fn hides_deleted_rows_by_default() {
-        let filter = QueryRowFilter::new(&request(), None).expect("filter should build");
+        let filter = QueryRowFilter::new(&request()).expect("filter should build");
 
         assert!(filter.classify_and_match(row(false)).is_some());
         assert!(filter.classify_and_match(row(true)).is_none());
@@ -109,13 +111,10 @@ mod tests {
 
     #[test]
     fn only_deleted_filters_to_deleted_rows() {
-        let filter = QueryRowFilter::new(
-            &QueryPlan {
-                only_deleted: true,
-                ..request()
-            },
-            None,
-        )
+        let filter = QueryRowFilter::new(&QueryPlan {
+            only_deleted: true,
+            ..request()
+        })
         .expect("filter should build");
 
         assert!(filter.classify_and_match(row(true)).is_some());
@@ -124,7 +123,7 @@ mod tests {
 
     #[test]
     fn filtered_rows_are_hidden_by_default() {
-        let filter = QueryRowFilter::new(&request(), None).expect("filter should build");
+        let filter = QueryRowFilter::new(&request()).expect("filter should build");
 
         assert!(!filter.include_filtered_state(true));
         assert!(filter.include_filtered_state(false));
@@ -132,13 +131,10 @@ mod tests {
 
     #[test]
     fn show_filtered_includes_both_visible_and_filtered_rows() {
-        let filter = QueryRowFilter::new(
-            &QueryPlan {
-                show_filtered: true,
-                ..request()
-            },
-            None,
-        )
+        let filter = QueryRowFilter::new(&QueryPlan {
+            show_filtered: true,
+            ..request()
+        })
         .expect("filter should build");
 
         assert!(filter.include_filtered_state(true));
@@ -147,16 +143,28 @@ mod tests {
 
     #[test]
     fn only_filtered_filters_to_filtered_rows() {
-        let filter = QueryRowFilter::new(
-            &QueryPlan {
-                only_filtered: true,
-                ..request()
-            },
-            None,
-        )
+        let filter = QueryRowFilter::new(&QueryPlan {
+            only_filtered: true,
+            ..request()
+        })
         .expect("filter should build");
 
         assert!(filter.include_filtered_state(true));
         assert!(!filter.include_filtered_state(false));
+    }
+
+    #[test]
+    fn explicit_filter_rules_classify_matching_rows() -> eyre::Result<()> {
+        let filter = QueryRowFilter::new(&QueryPlan {
+            filter_rules: vec![QueryFilterRuleLine::parse(r"EXCLUDE C:\music")?],
+            show_filtered: true,
+            ..request()
+        })?;
+
+        let matched = filter
+            .classify_and_match(row(false))
+            .expect("show_filtered should retain filtered rows");
+        assert!(matched.is_filtered);
+        Ok(())
     }
 }

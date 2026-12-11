@@ -3,7 +3,6 @@ use crate::machine::config::DEFAULT_IDLE_TIMEOUT_SECS;
 use crate::machine::config::DEFAULT_PIPE_NAME;
 use crate::machine::config::DEFAULT_SERVICE_NAME;
 use crate::machine::config::FacetPathBuf;
-use crate::machine::config::default_ignored_rules_path_patterns;
 use crate::machine::config::default_sync_dir;
 use crate::machine::config::is_access_denied_error;
 use crate::machine::config::machine_config_path;
@@ -26,8 +25,6 @@ pub struct MachineConfig {
     /// [`Self::with_normalized_defaults`] fills it during load.
     #[facet(default)]
     pub installed_service_exe_path: Option<FacetPathBuf>,
-    #[facet(default)]
-    pub ignored_rules_path_patterns: Vec<String>,
 }
 
 impl MachineConfig {
@@ -43,7 +40,6 @@ impl MachineConfig {
             installed_service_exe_path: Some(
                 crate::machine::config::installed_service_exe_path().into(),
             ),
-            ignored_rules_path_patterns: default_ignored_rules_path_patterns(),
         }
     }
 
@@ -52,9 +48,6 @@ impl MachineConfig {
         if self.installed_service_exe_path.is_none() {
             self.installed_service_exe_path =
                 Some(crate::machine::config::installed_service_exe_path().into());
-        }
-        if self.ignored_rules_path_patterns.is_empty() {
-            self.ignored_rules_path_patterns = default_ignored_rules_path_patterns();
         }
         self
     }
@@ -126,21 +119,9 @@ impl MachineConfig {
 #[cfg(test)]
 mod tests {
     use super::MachineConfig;
-    use crate::machine::config::DEFAULT_IGNORED_RULES_PATH_PATTERNS;
-    use crate::machine::config::default_ignored_rules_path_patterns;
 
     #[test]
-    fn new_machine_config_includes_default_ignored_rules_paths() {
-        let config = MachineConfig::new(String::from("owner"), None);
-
-        assert_eq!(
-            config.ignored_rules_path_patterns,
-            default_ignored_rules_path_patterns()
-        );
-    }
-
-    #[test]
-    fn legacy_machine_config_without_ignored_rules_paths_still_parses() {
+    fn legacy_machine_config_with_removed_ignored_rules_paths_still_parses() -> eyre::Result<()> {
         let config = facet_json::from_str::<MachineConfig>(
             r#"{
                 "version": 1,
@@ -148,29 +129,19 @@ mod tests {
                 "sync_dir": "C:\\ProgramData\\teamy_mft\\cache",
                 "pipe_name": "\\\\.\\pipe\\teamy-mft-daemon",
                 "service_name": "teamy-mft-daemon",
-                "idle_timeout_secs": 300
+                "idle_timeout_secs": 300,
+                "ignored_rules_path_patterns": ["**/$RECYCLE.BIN/**"]
             }"#,
         )
-        .expect("legacy machine config should parse")
+        .expect("legacy machine config should ignore removed ignored_rules_path_patterns")
         .with_normalized_defaults();
 
-        assert_eq!(
-            config.ignored_rules_path_patterns,
-            default_ignored_rules_path_patterns()
-        );
         assert_eq!(
             config.installed_service_exe_path,
             Some(crate::machine::config::installed_service_exe_path().into())
         );
-        assert!(
-            config
-                .ignored_rules_path_patterns
-                .iter()
-                .any(|pattern| pattern.contains("CARGO_HOME"))
-        );
-        assert_eq!(
-            config.ignored_rules_path_patterns.len(),
-            DEFAULT_IGNORED_RULES_PATH_PATTERNS.len()
-        );
+        let serialized = facet_json::to_string(&config)?;
+        assert!(!serialized.contains("ignored_rules_path_patterns"));
+        Ok(())
     }
 }

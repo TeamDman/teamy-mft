@@ -16,7 +16,6 @@ use crate::machine::ipc::RpcQueryResponse;
 use crate::machine::ipc::StatusRequest;
 use crate::machine::ipc::StatusResponse;
 use crate::machine::live_drive_state::LiveDriveState;
-use crate::query::QueryFilterRules;
 use crate::query::QueryLimit;
 use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
@@ -952,25 +951,7 @@ fn query_published_drive(
     request: &QueryPlan,
 ) -> eyre::Result<Vec<QueryResultRow>> {
     let query_plan = request.clone();
-    let filter_rules = match QueryFilterRules::discover_for_drive_letters(
-        &[drive],
-        sync_dir,
-        request.profile.as_deref(),
-    ) {
-        Ok(rules) => Some(rules),
-        Err(error) => {
-            if crate::query::normalize_profile_name(request.profile.as_deref())?.is_some() {
-                return Err(error);
-            }
-            warn!(
-                drive = %drive,
-                error = %error,
-                "Published-cache query could not load filter rules; treating paths as visible"
-            );
-            None
-        }
-    };
-    let filter = QueryRowFilter::new(request, filter_rules)?;
+    let filter = QueryRowFilter::new(request)?;
     let limit = request.limit.get();
     let mut rows = Vec::with_capacity(limit.unwrap_or_default());
 

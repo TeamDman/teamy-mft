@@ -22,27 +22,6 @@ pub const SEARCH_INDEX_FILE_EXTENSION: &str = ".mft_search_index";
 pub const OVERLAY_SEARCH_INDEX_FILE_EXTENSION: &str = ".mft_overlay_search_index";
 pub const OVERLAY_SEARCH_INDEX_TEMP_FILE_EXTENSION: &str = "mft_overlay_search_index.tmp";
 pub const CHECKPOINT_FILE_EXTENSION: &str = ".mft_checkpoint.json";
-pub const DEFAULT_IGNORED_RULES_PATH_PATTERNS: &[&str] = &[
-    "**/$RECYCLE.BIN/**",
-    "**/AppData/Roaming/Code/User/History/**",
-    "**/AppData/Roaming/Cursor/User/History/**",
-    "**/AppData/Roaming/Windsurf/User/History/**",
-    "**/.config/Code/User/History/**",
-    "**/.config/Cursor/User/History/**",
-    "**/.config/Windsurf/User/History/**",
-    "**/.vscode/**/History/**",
-    "**/CARGO_HOME/registry/src/**",
-    "**/.cargo/registry/src/**",
-    "**/cargo/registry/src/**",
-];
-
-#[must_use]
-pub fn default_ignored_rules_path_patterns() -> Vec<String> {
-    DEFAULT_IGNORED_RULES_PATH_PATTERNS
-        .iter()
-        .map(|pattern| (*pattern).to_owned())
-        .collect()
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[repr(transparent)]

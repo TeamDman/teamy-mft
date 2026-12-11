@@ -1,47 +1,32 @@
-use crate::machine::MachineConfig;
-use crate::query::DEFAULT_PROFILE_NAME;
+use crate::query::QueryFilterRuleLine;
 use crate::query::QueryLimit;
 use crate::query::QueryRule;
 use crate::query::QueryString;
-use crate::query::normalize_profile_name;
 use crate::windows_utils::storage::DriveLetterPattern;
-use arbitrary::Arbitrary;
 use facet::Facet;
-use figue::{self as args};
 
-#[derive(Facet, PartialEq, Debug, Arbitrary, Default, Clone)]
-#[facet(rename_all = "kebab-case")]
+#[derive(Facet, PartialEq, Eq, Debug, Default, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "CLI flags map directly to independent query toggles"
+    reason = "Query visibility flags map directly to independent filtering toggles"
 )]
 pub struct QueryPlan {
-    #[facet(flatten, default)]
     pub query: QueryString,
-    /// Restrict results to these paths. Directories include descendants; files match exactly. Repeat `--in` to OR scopes.
-    #[facet(args::named, default)]
+    /// Restrict results to these paths. Directories include descendants; files match exactly. Multiple entries are `OR`ed.
     pub r#in: Vec<String>,
-    /// Apply profile-specific `.teamy_mft_rules` files in addition to global rules.
-    #[facet(args::named, default)]
-    pub profile: Option<String>,
-    /// Drive letter pattern to match drives whose cached MFTs will be queried (e.g., "*", "C", "CD", "C,D"). Compatibility alias: `--drive`.
-    /// Unscoped wildcard queries warn and skip drives without an index; explicit drive letters require indexes.
-    #[facet(args::named, args::alias = "drive", default)]
+    /// Explicit path filter rules evaluated in ascending `order`, then declaration order.
+    pub filter_rules: Vec<QueryFilterRuleLine>,
+    /// Drive letter pattern to match drives whose cached MFTs will be queried (e.g., "*", "C", "CD", "C,D").
     pub drive_letter_pattern: DriveLetterPattern,
-    /// Maximum number of results to show
-    #[facet(args::named, default)]
+    /// Maximum number of results to show.
     pub limit: QueryLimit,
-    /// Include paths that contain one or more deleted MFT entries
-    #[facet(args::named, default)]
+    /// Include paths that contain one or more deleted MFT entries.
     pub include_deleted: bool,
-    /// Show only paths that contain one or more deleted MFT entries
-    #[facet(args::named, default)]
+    /// Show only paths that contain one or more deleted MFT entries.
     pub only_deleted: bool,
-    /// Include paths filtered out by `.teamy_mft_rules` filter rules
-    #[facet(args::named, default)]
+    /// Include paths filtered out by `filter_rules`.
     pub show_filtered: bool,
-    /// Show only paths filtered out by `.teamy_mft_rules` filter rules
-    #[facet(args::named, default)]
+    /// Show only paths filtered out by `filter_rules`.
     pub only_filtered: bool,
 }
 
@@ -54,7 +39,7 @@ impl QueryPlan {
         }
     }
 
-    /// Build a query plan from CLI positional inputs.
+    /// Build a query plan from positional query inputs (`AND` by default, `|` for `OR`).
     ///
     /// # Errors
     ///
@@ -75,46 +60,11 @@ impl QueryPlan {
     pub fn new(pattern: impl Into<String>) -> Self {
         Self::parse_inputs(&[pattern.into()]).expect("single non-empty query should parse")
     }
-
-    /// # Errors
-    ///
-    /// Returns an error if the current process is not allowed to use the
-    /// logical default profile or if the selected profile name is invalid.
-    pub fn ensure_selected_profile_allowed(&self) -> eyre::Result<()> {
-        let current_sid = crate::machine::security::current_user_sid_string()?;
-        let machine_config = MachineConfig::load_for_client()?;
-        let is_in_builtin_administrators =
-            crate::windows_utils::elevation::is_in_builtin_administrators()?;
-        self.ensure_selected_profile_allowed_for_identity(
-            machine_config.owner_sid.as_str(),
-            current_sid.as_str(),
-            is_in_builtin_administrators,
-        )
-    }
-
-    fn ensure_selected_profile_allowed_for_identity(
-        &self,
-        owner_sid: &str,
-        current_sid: &str,
-        is_in_builtin_administrators: bool,
-    ) -> eyre::Result<()> {
-        if normalize_profile_name(self.profile.as_deref())?.is_some()
-            || (!owner_sid.is_empty() && owner_sid == current_sid)
-            || is_in_builtin_administrators
-        {
-            return Ok(());
-        }
-        eyre::bail!(
-            "The {} profile is disabled for queries started by users other than the installed machine-cache owner unless the current token is in BUILTIN\\Administrators. This usually means the query is running in a sandboxed or restricted account. Re-run the query with `--profile <name>`.",
-            DEFAULT_PROFILE_NAME
-        );
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::QueryPlan;
-    use crate::query::DEFAULT_PROFILE_NAME;
     use crate::query::MatchingRowIndices;
     use crate::query::QueryNeedle;
     use crate::query::QueryRule;
@@ -169,14 +119,22 @@ mod tests {
     }
 
     #[test]
-    fn repeated_positional_args_are_ored() {
+    fn repeated_positional_args_are_anded() {
         assert_eq!(
             matching_paths(
-                &["flower .jar>", "trees.zip"],
-                &["flower.jar", "trees.zip", "other.bin"]
+                &["flower", ".jar>"],
+                &["flower.jar", "flower.zip", "other.jar", "trees.zip"]
             ),
-            vec!["flower.jar", "trees.zip"]
+            vec!["flower.jar"]
         );
+    }
+
+    #[test]
+    fn repeated_positional_args_and_whitespace_separated_terms_unify_to_the_same_plan() {
+        let via_single_arg = QueryPlan::parse_inputs(&[String::from("flower .jar>")]).unwrap();
+        let via_args =
+            QueryPlan::parse_inputs(&[String::from("flower"), String::from(".jar>")]).unwrap();
+        assert_eq!(via_single_arg, via_args);
     }
 
     #[test]
@@ -191,23 +149,45 @@ mod tests {
     }
 
     #[test]
-    fn pipes_and_argument_array_unify_to_the_same_plan() {
-        let via_pipe = matching_paths(
-            &["flower .jar> | trees.zip"],
-            &["flower.jar", "trees.zip", "other.bin"],
+    fn standalone_pipe_argument_is_ored_and_matches_inline_pipe_plan() {
+        let via_inline_pipe =
+            QueryPlan::parse_inputs(&[String::from("flower .jar> | trees.zip")]).unwrap();
+        let via_pipe_arg = QueryPlan::parse_inputs(&[
+            String::from("flower"),
+            String::from(".jar>"),
+            String::from("|"),
+            String::from("trees.zip"),
+        ])
+        .unwrap();
+        assert_eq!(via_inline_pipe, via_pipe_arg);
+        assert_eq!(
+            matching_paths(
+                &["flower", ".jar>", "|", "trees.zip"],
+                &["flower.jar", "flower.zip", "trees.zip", "other.bin"]
+            ),
+            vec!["flower.jar", "trees.zip"]
         );
-        let via_args = matching_paths(
-            &["flower .jar>", "trees.zip"],
-            &["flower.jar", "trees.zip", "other.bin"],
+    }
+
+    #[test]
+    fn and_binds_tighter_than_or_across_arguments() {
+        let plan = QueryPlan::parse_inputs(&[String::from("alpha | beta"), String::from("gamma")])
+            .unwrap();
+        assert_eq!(plan.query.to_string(), "alpha | beta gamma");
+        assert_eq!(
+            matching_paths(
+                &["alpha | beta", "gamma"],
+                &["alpha.txt", "beta.txt", "gamma.txt", "beta-gamma.txt"]
+            ),
+            vec!["alpha.txt", "beta-gamma.txt"]
         );
-        assert_eq!(via_pipe, via_args);
     }
 
     #[test]
     fn apostrophe_is_treated_as_a_literal_query_character() {
         assert_eq!(
             matching_paths(
-                &["o'connor .txt>", "trees"],
+                &["o'connor", ".txt>", "|", "trees"],
                 &["O'Connor.txt", "oconnor.txt", "trees.zip"]
             ),
             vec!["O'Connor.txt", "trees.zip"]
@@ -216,10 +196,13 @@ mod tests {
 
     #[test]
     fn multiple_pipe_segments_and_blank_segments_are_ignored() {
+        let plan = QueryPlan::parse_inputs(&[String::from(" | flower .jar> |  | trees.zip | ")])
+            .expect("query with blank pipe segments should parse");
+        assert_eq!(plan.query.groups.len(), 2);
         assert_eq!(
             matching_paths(
                 &[" | flower .jar> |  | trees.zip | "],
-                &["flower.jar", "trees.zip", "other.bin"]
+                &["flower.jar", "trees.zip", "other bin.txt", "other.bin"]
             ),
             vec!["flower.jar", "trees.zip"]
         );
@@ -227,8 +210,13 @@ mod tests {
 
     #[test]
     fn postings_candidate_rows_follow_or_of_ands_semantics() {
-        let plan = QueryPlan::parse_inputs(&[String::from("alpha beta"), String::from("gamma")])
-            .expect("query should parse");
+        let plan = QueryPlan::parse_inputs(&[
+            String::from("alpha"),
+            String::from("beta"),
+            String::from("|"),
+            String::from("gamma"),
+        ])
+        .expect("query should parse");
 
         let candidates = plan
             .query
@@ -253,9 +241,30 @@ mod tests {
 
     #[test]
     fn empty_inputs_are_rejected() {
-        let query_inputs = vec![String::new(), "|".to_owned()];
-        let _error = QueryPlan::parse_inputs(&query_inputs)
-            .expect_err("empty query inputs should be rejected");
+        for query_inputs in [
+            vec![],
+            vec![String::new()],
+            vec![String::from("flower"), String::new()],
+            vec![String::from("|")],
+            vec![String::from(" | ")],
+        ] {
+            let _error = QueryPlan::parse_inputs(&query_inputs)
+                .expect_err("empty or pipe-only query inputs should be rejected");
+        }
+    }
+
+    #[test]
+    fn whitespace_only_argument_combines_with_adjacent_terms_via_and() {
+        let plan = QueryPlan::parse_inputs(&[
+            String::from("alpha"),
+            String::from("   "),
+            String::from("beta"),
+        ])
+        .expect("query should parse");
+
+        assert!(plan.query.matches("alpha   beta"));
+        assert!(!plan.query.matches("alpha beta"));
+        assert!(!plan.query.matches("alpha   gamma"));
     }
 
     #[test]
@@ -441,55 +450,5 @@ mod tests {
         assert!(plan.query.matches("repo/cargo.toml"));
         assert!(!plan.query.matches("repo/my-cargo.toml"));
         assert!(!plan.query.matches("repo/Cargo.toml.backup"));
-    }
-
-    #[test]
-    fn default_profile_is_rejected_for_non_admin_tokens() {
-        let plan = QueryPlan::new("flower");
-        let error = plan
-            .ensure_selected_profile_allowed_for_identity("S-1-5-21-owner", "S-1-5-21-other", false)
-            .expect_err("default profile should be blocked outside administrators");
-        assert!(error.to_string().contains(DEFAULT_PROFILE_NAME));
-        assert!(error.to_string().contains("`--profile <name>`"));
-    }
-
-    #[test]
-    fn default_profile_alias_is_rejected_for_non_admin_tokens() {
-        let plan = QueryPlan {
-            profile: Some(DEFAULT_PROFILE_NAME.to_owned()),
-            ..QueryPlan::new("flower")
-        };
-        let error = plan
-            .ensure_selected_profile_allowed_for_identity("S-1-5-21-owner", "S-1-5-21-other", false)
-            .expect_err("default alias should be blocked outside administrators");
-        assert!(error.to_string().contains(DEFAULT_PROFILE_NAME));
-    }
-
-    #[test]
-    fn named_profile_is_allowed_for_non_admin_tokens() {
-        let plan = QueryPlan {
-            profile: Some(String::from("music")),
-            ..QueryPlan::new("flower")
-        };
-        plan.ensure_selected_profile_allowed_for_identity(
-            "S-1-5-21-owner",
-            "S-1-5-21-other",
-            false,
-        )
-        .expect("named profiles should stay available outside administrators");
-    }
-
-    #[test]
-    fn default_profile_is_allowed_for_admin_tokens() {
-        QueryPlan::new("flower")
-            .ensure_selected_profile_allowed_for_identity("S-1-5-21-owner", "S-1-5-21-other", true)
-            .expect("administrators should keep access to the default profile");
-    }
-
-    #[test]
-    fn default_profile_is_allowed_for_machine_cache_owner() {
-        QueryPlan::new("flower")
-            .ensure_selected_profile_allowed_for_identity("S-1-5-21-owner", "S-1-5-21-owner", false)
-            .expect("the installed machine-cache owner should keep access to the default profile");
     }
 }

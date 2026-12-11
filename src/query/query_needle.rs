@@ -1,4 +1,7 @@
-#[derive(Debug, Clone, PartialEq)]
+use facet::Facet;
+
+#[derive(Debug, Clone, PartialEq, Eq, Facet)]
+#[repr(u8)]
 pub enum QueryNeedle {
     AsciiLower(Vec<u8>),
     UnicodeLower(String),

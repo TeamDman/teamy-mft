@@ -2,7 +2,6 @@ use super::query_runtime::QueryRowVisitor;
 use crate::domain::DriveLetter;
 use crate::machine::DriveArtifactInfo;
 use crate::machine::MachineConfig;
-use crate::query::QueryFilterRules;
 use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
 use crate::query::QueryRowFilter;
@@ -185,12 +184,7 @@ impl QuerySession {
             selected_drives.push(drive);
         }
         let drive_letters = selected_drives;
-        let filter_rules = QueryFilterRules::discover_for_drive_letters(
-            &drive_letters,
-            &self.sync_dir,
-            query_plan.profile.as_deref(),
-        )?;
-        let filter = QueryRowFilter::new(query_plan, Some(filter_rules))?;
+        let filter = QueryRowFilter::new(query_plan)?;
 
         for &drive in &drive_letters {
             let _guard = info_span!("visit_drive_rows", drive = %drive).entered();

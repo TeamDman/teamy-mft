@@ -1,9 +1,11 @@
 use crate::query::QueryNeedle;
 use crate::query::query_needle::QUERY_TRIGRAM_LEN;
+use facet::Facet;
 use std::fmt::Display;
 use std::str::FromStr;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Facet)]
+#[repr(u8)]
 pub enum QueryRule {
     MatchAll,
     PrefixCaseInsensitive(QueryNeedle),
@@ -21,6 +23,17 @@ impl QueryRule {
             | Self::ContainsCaseInsensitive(needle)
             | Self::EndsWithCaseInsensitive(needle)
             | Self::EqualsCaseInsensitive(needle) => needle.is_empty(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_whitespace_only(&self) -> bool {
+        match self {
+            Self::MatchAll => false,
+            Self::PrefixCaseInsensitive(needle)
+            | Self::ContainsCaseInsensitive(needle)
+            | Self::EndsWithCaseInsensitive(needle)
+            | Self::EqualsCaseInsensitive(needle) => needle.normalized_str().trim().is_empty(),
         }
     }
 
