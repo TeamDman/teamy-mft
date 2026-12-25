@@ -16,11 +16,15 @@ use crate::machine::ipc::RpcQueryResponse;
 use crate::machine::ipc::StatusRequest;
 use crate::machine::ipc::StatusResponse;
 use crate::machine::live_drive_state::LiveDriveState;
+use crate::query::BatchLookupHit;
+use crate::query::BatchLookupRequest;
 use crate::query::QueryLimit;
 use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
 use crate::query::QueryRowFilter;
+use crate::query::QueryScope;
 use crate::query::resolve_query_scopes;
+use crate::query::visit_drive_batch_lookup_hits;
 use crate::query::visit_drive_search_index_rows;
 use crate::sync::SyncPlan;
 use crate::sync::SyncRequest;
@@ -110,6 +114,17 @@ struct DaemonQueryOutcome {
     rows: Vec<crate::query::QueryResultRow>,
 }
 
+#[derive(Debug)]
+struct DaemonDriveBatchHits {
+    hits: Vec<BatchLookupHit>,
+    degraded: Option<(DriveLetter, String)>,
+}
+
+#[derive(Debug)]
+struct DaemonBatchOutcome {
+    hits: Vec<BatchLookupHit>,
+}
+
 enum DriveWorkerCommand {
     Query {
         query_plan: QueryPlan,
@@ -117,6 +132,14 @@ enum DriveWorkerCommand {
         rpc_method: &'static str,
         cancel: CancellationScope,
         response: oneshot::Sender<Result<DaemonDriveQueryRows, MachineError>>,
+    },
+    QueryBatch {
+        request: BatchLookupRequest,
+        scopes: Vec<QueryScope>,
+        correlation_id: CorrelationId,
+        rpc_method: &'static str,
+        cancel: CancellationScope,
+        response: oneshot::Sender<Result<DaemonDriveBatchHits, MachineError>>,
     },
     Warm,
     Flush,
@@ -262,6 +285,29 @@ impl DriveWorker {
             .map_err(|_recv_error| MachineError::degraded("daemon drive worker stopped"))?
     }
 
+    async fn query_batch(
+        &self,
+        request: BatchLookupRequest,
+        scopes: Vec<QueryScope>,
+        correlation_id: CorrelationId,
+        rpc_method: &'static str,
+        cancel: CancellationScope,
+    ) -> Result<DaemonDriveBatchHits, MachineError> {
+        let (response, rx) = oneshot::channel();
+        self.tx
+            .send(DriveWorkerCommand::QueryBatch {
+                request,
+                scopes,
+                correlation_id,
+                rpc_method,
+                cancel,
+                response,
+            })
+            .map_err(|_send_error| MachineError::degraded("daemon drive worker stopped"))?;
+        rx.await
+            .map_err(|_recv_error| MachineError::degraded("daemon drive worker stopped"))?
+    }
+
     fn snapshot(&self) -> DriveWorkerStatusSnapshot {
         self.status
             .lock()
@@ -342,6 +388,77 @@ impl DriveWorkerState {
             .query(request, cancel)
             .map(|rows| DaemonDriveQueryRows {
                 rows,
+                degraded: None,
+            })
+    }
+
+    fn query_batch_with_cancel(
+        &mut self,
+        request: &BatchLookupRequest,
+        scopes: &[QueryScope],
+        cancel: &CancellationScope,
+    ) -> Result<DaemonDriveBatchHits, MachineError> {
+        if cancel.is_cancelled() || request.needles.is_empty() {
+            return Ok(DaemonDriveBatchHits {
+                hits: Vec::new(),
+                degraded: None,
+            });
+        }
+        if self.mode == DriveWorkerRuntimeMode::PublishedIndexOnly || self.snapshot_only.is_some() {
+            return query_published_drive_batch(
+                self.drive,
+                &self.sync_dir,
+                request,
+                scopes,
+                cancel,
+            )
+            .map(|hits| DaemonDriveBatchHits {
+                hits,
+                degraded: self
+                    .snapshot_only
+                    .as_ref()
+                    .map(|message| (self.drive, message.clone())),
+            })
+            .map_err(|error| MachineError::degraded(error.to_string()));
+        }
+        if let Err(error) = self.refresh(cancel) {
+            if cancel.is_cancelled() {
+                return Ok(DaemonDriveBatchHits {
+                    hits: Vec::new(),
+                    degraded: None,
+                });
+            }
+            return match query_published_drive_batch(
+                self.drive,
+                &self.sync_dir,
+                request,
+                scopes,
+                cancel,
+            ) {
+                Ok(hits) => {
+                    let message = format!(
+                        "{}; served published cache for this drive instead",
+                        error.message
+                    );
+                    self.mark_snapshot_only(message.clone());
+                    Ok(DaemonDriveBatchHits {
+                        hits,
+                        degraded: Some((self.drive, message)),
+                    })
+                }
+                Err(fallback_error) => Err(MachineError::degraded(format!(
+                    "{}; published cache fallback also failed: {fallback_error}",
+                    error.message
+                ))),
+            };
+        }
+
+        self.state
+            .as_mut()
+            .ok_or_else(|| MachineError::degraded(format!("Drive {} is not loaded", self.drive)))?
+            .query_batch(request, scopes, cancel)
+            .map(|hits| DaemonDriveBatchHits {
+                hits,
                 degraded: None,
             })
     }
@@ -457,6 +574,44 @@ fn run_drive_worker(
                         }))
                         .map_err(|payload| {
                             machine_error_from_panic("query request panicked", payload)
+                        })
+                        .and_then(|result| result)
+                    }
+                };
+                state.active_jobs = state.active_jobs.saturating_sub(1);
+                state.loading = false;
+                publish_drive_worker_status(state, status);
+                let _ = response.send(result);
+            }
+            Ok(DriveWorkerCommand::QueryBatch {
+                request,
+                scopes,
+                correlation_id,
+                rpc_method,
+                cancel,
+                response,
+            }) => {
+                state.active_jobs += 1;
+                state.loading = state.state.is_none() && state.degraded.is_none();
+                publish_drive_worker_status(state, status);
+                let span = tracing::info_span!(
+                    "daemon_rpc",
+                    correlation_id = %correlation_id,
+                    rpc_method
+                );
+                let result = {
+                    let _entered = span.enter();
+                    if cancel.is_cancelled() {
+                        Ok(DaemonDriveBatchHits {
+                            hits: Vec::new(),
+                            degraded: None,
+                        })
+                    } else {
+                        std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            state.query_batch_with_cancel(&request, &scopes, &cancel)
+                        }))
+                        .map_err(|payload| {
+                            machine_error_from_panic("query_batch request panicked", payload)
                         })
                         .and_then(|result| result)
                     }
@@ -744,6 +899,68 @@ impl DaemonWorker {
         Ok(DaemonQueryOutcome { rows })
     }
 
+    async fn query_batch(
+        &self,
+        request: BatchLookupRequest,
+        correlation_id: CorrelationId,
+        rpc_method: &'static str,
+        cancel: CancellationScope,
+    ) -> Result<DaemonBatchOutcome, MachineError> {
+        let mut hits = Vec::new();
+        let mut queried_drives = 0usize;
+        let mut degraded_drives = Vec::new();
+        let scopes = resolve_query_scopes(&request.r#in)
+            .map_err(|error| MachineError::request_invalid(error.to_string()))?;
+        let drive_letters = request
+            .drive_letter_pattern
+            .into_drive_letters_for_scope_roots(scopes.iter().map(|scope| scope.root.as_path()))
+            .map_err(|error| MachineError::request_invalid(error.to_string()))?;
+
+        for &drive in &drive_letters {
+            if cancel.is_cancelled() {
+                tracing::warn!("Daemon batch lookup cancelled by client");
+                break;
+            }
+            match self
+                .drive_worker(drive)
+                .query_batch(
+                    request.clone(),
+                    scopes.clone(),
+                    correlation_id.clone(),
+                    rpc_method,
+                    cancel.clone(),
+                )
+                .await
+            {
+                Ok(drive_hits) => {
+                    if let Some(degraded) = drive_hits.degraded {
+                        degraded_drives.push(degraded);
+                    }
+                    queried_drives += 1;
+                    hits.extend(drive_hits.hits);
+                }
+                Err(error) => degraded_drives.push((drive, error.message)),
+            }
+        }
+
+        if queried_drives == 0 && !degraded_drives.is_empty() {
+            return Err(MachineError::degraded(format_degraded_query_drives(
+                &degraded_drives,
+            )));
+        }
+
+        if !degraded_drives.is_empty() {
+            warn!(
+                queried_drives,
+                degraded_drive_count = degraded_drives.len(),
+                degraded_drives = %format_degraded_query_drives(&degraded_drives),
+                "Daemon batch lookup used published snapshot fallback for some drives"
+            );
+        }
+
+        Ok(DaemonBatchOutcome { hits })
+    }
+
     fn drive_worker(&self, drive: DriveLetter) -> DriveWorker {
         let mut workers = self
             .drive_workers
@@ -975,6 +1192,21 @@ fn query_published_drive(
     )?;
 
     Ok(rows)
+}
+
+fn query_published_drive_batch(
+    drive: DriveLetter,
+    sync_dir: &std::path::Path,
+    request: &BatchLookupRequest,
+    scopes: &[QueryScope],
+    cancel: &CancellationScope,
+) -> eyre::Result<Vec<BatchLookupHit>> {
+    let mut hits = Vec::new();
+    let _ = visit_drive_batch_lookup_hits(drive, sync_dir, request, scopes, Some(cancel), |hit| {
+        hits.push(hit);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(hits)
 }
 
 fn published_drive_cache_available(
@@ -1337,6 +1569,82 @@ impl MachineDaemonService {
             .await
             .map_err(|error| MachineError::degraded(error.to_string()))?
     }
+
+    async fn run_query_batch_stream_in_span(
+        &self,
+        request: BatchLookupRequest,
+        hits: &vox::Tx<BatchLookupHit>,
+        cancel: &mut vox::Rx<u8>,
+        correlation_id: &CorrelationId,
+    ) -> Result<(), MachineError> {
+        let worker = self.worker.clone();
+        let request_for_body = request.clone();
+
+        let span = tracing::info_span!(
+            "daemon_rpc",
+            correlation_id = %correlation_id,
+            rpc_method = "query_batch"
+        );
+        let (_, task) = self.cancellation_scope.with_async_child_scope(|request_cancellation_token| async move {
+            let result: Result<_, MachineError> = async {
+                let cancellation_token_for_watcher = request_cancellation_token.clone();
+                tracing::info!(
+                    needles = request_for_body.needles.len(),
+                    mode = %request_for_body.mode,
+                    drive_pattern = %request_for_body.drive_letter_pattern,
+                    "Running daemon streamed batch lookup"
+                );
+                let mut emitted_hits = 0usize;
+                let batch = worker.query_batch(
+                    request_for_body,
+                    correlation_id.clone(),
+                    "query_batch",
+                    request_cancellation_token.clone(),
+                );
+                tokio::pin!(batch);
+                let outcome = loop {
+                    tokio::select! {
+                        response = &mut batch => break response?,
+                        cancel_result = cancel.recv() => {
+                            match cancel_result {
+                                Ok(Some(_) | None) => {
+                                    cancellation_token_for_watcher
+                                        .request_cancel("Daemon batch lookup cancelled by client");
+                                    tracing::warn!("Daemon batch lookup cancelled by client");
+                                    return Ok(());
+                                }
+                                Err(error) => {
+                                    tracing::debug!(error = %error, "Daemon batch lookup cancel channel failed");
+                                }
+                            }
+                        }
+                    }
+                };
+                for hit in outcome.hits {
+                    if request_cancellation_token.is_cancelled() {
+                        tracing::warn!("Daemon batch lookup cancelled");
+                        return Ok(());
+                    }
+                    if query_stream_cancelled(cancel).await {
+                        request_cancellation_token
+                            .request_cancel("Daemon batch lookup cancelled by client");
+                        tracing::warn!("Daemon batch lookup cancelled by client");
+                        return Ok(());
+                    }
+                    if hits.send(hit).await.is_err() {
+                        return Ok(());
+                    }
+                    emitted_hits += 1;
+                }
+                tracing::info!(matched_hits = emitted_hits, "Daemon batch lookup completed");
+                Ok(())
+            }.await;
+            eyre::Ok(result)
+        });
+        task.instrument(span)
+            .await
+            .map_err(|error| MachineError::degraded(error.to_string()))?
+    }
 }
 
 async fn query_stream_cancelled(cancel: &mut vox::Rx<u8>) -> bool {
@@ -1477,6 +1785,32 @@ impl MachineDaemonRpc for MachineDaemonService {
             }
             Err(error) => {
                 let _ = rows.close(Vec::default().into()).await;
+                stop_log_forwarder(log_forwarder).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn query_batch(
+        &self,
+        request: BatchLookupRequest,
+        hits: vox::Tx<BatchLookupHit>,
+        logs: vox::Tx<crate::machine::daemon_log::DaemonLogWireEvent>,
+        mut cancel: vox::Rx<u8>,
+    ) -> Result<CorrelationId, MachineError> {
+        let correlation_id = next_correlation_id("query_batch");
+        let log_forwarder = spawn_correlation_log_forwarder(correlation_id.clone(), logs);
+        let response = self
+            .run_query_batch_stream_in_span(request, &hits, &mut cancel, &correlation_id)
+            .await;
+        match response {
+            Ok(()) => {
+                let _ = hits.close(Vec::default().into()).await;
+                stop_log_forwarder(log_forwarder).await;
+                Ok(correlation_id)
+            }
+            Err(error) => {
+                let _ = hits.close(Vec::default().into()).await;
                 stop_log_forwarder(log_forwarder).await;
                 Err(error)
             }
@@ -2505,5 +2839,107 @@ mod tests {
             assert!(snapshot.degraded.is_none());
             Ok(())
         })
+    }
+
+    #[tokio::test]
+    async fn daemon_query_batch_streams_bracketed_token_hits_over_vox() -> eyre::Result<()> {
+        CancellationToken::new()
+            .with_async_scope(|scope| async move {
+                let temp_dir = tempfile::tempdir()?;
+                let sync_dir = temp_dir.path().to_path_buf();
+                let paths = DriveArtifactInfo::new(&sync_dir, DriveLetter::C);
+                SearchIndexBytesMut::from_rows(
+                    SearchIndexHeader::new(DriveLetter::C, Information::new::<byte>(256), 2),
+                    &[
+                        SearchIndexPathRow {
+                            path: String::from(r"C:\Archive\Clip [yt_dQw4w9WgXcQ].mkv").into(),
+                            has_deleted_entries: false,
+                        },
+                        SearchIndexPathRow {
+                            path: String::from(r"C:\Archive\Post [x_1893204912345678901].json")
+                                .into(),
+                            has_deleted_entries: false,
+                        },
+                    ],
+                )?
+                .write_to_path(&paths.base_index_path)?;
+
+                let config = MachineConfig::new(String::new(), Some(sync_dir.clone()));
+                let (tx, _rx) = crossbeam_channel::unbounded();
+                let drive_worker = DriveWorker::start(
+                    DriveLetter::C,
+                    sync_dir.clone(),
+                    DriveWorkerRuntimeMode::PublishedIndexOnly,
+                    &scope,
+                );
+                let mut drive_workers = FxHashMap::default();
+                drive_workers.insert(DriveLetter::C, drive_worker.clone());
+
+                let service = MachineDaemonService {
+                    config,
+                    worker: DaemonWorker {
+                        tx,
+                        status: Arc::new(StdMutex::new(DaemonWorkerStatusSnapshot::default())),
+                        drive_workers: Arc::new(StdMutex::new(drive_workers)),
+                        sync_dir,
+                        cancellation_token: CancellationToken::new(),
+                        cancellation_scope: scope.clone(),
+                    },
+                    cancellation_scope: scope.clone(),
+                };
+                let (client_link, server_link) = vox::memory_link_pair(16);
+                let server = tokio::spawn(async move {
+                    vox::acceptor_on(server_link)
+                        .on_lane(MachineDaemonRpcDispatcher::new(service))
+                        .establish_connection()
+                        .await
+                });
+                let client = vox::initiator_on(client_link)
+                    .establish::<MachineDaemonRpcClient>()
+                    .await?;
+                let _connection = server.await??;
+
+                let (hits_tx, mut hits_rx) = vox::channel::<crate::query::BatchLookupHit>();
+                let (logs_tx, _logs_rx) = vox::channel();
+                let (_cancel_tx, cancel_rx) = vox::channel::<u8>();
+
+                let request = crate::query::BatchLookupRequest {
+                    needles: vec![
+                        String::from("dQw4w9WgXcQ"),
+                        String::from("missing_id"),
+                        String::from("x_1893204912345678901"),
+                    ],
+                    mode: crate::query::BatchLookupMode::BracketedToken,
+                    case_sensitive: true,
+                    drive_letter_pattern: DriveLetterPattern(String::from("C")),
+                    ..Default::default()
+                };
+
+                let rpc = tokio::spawn(async move {
+                    client
+                        .query_batch(request, hits_tx, logs_tx, cancel_rx)
+                        .await
+                });
+                let mut received = Vec::new();
+                while let Some(hit) = hits_rx.recv().await? {
+                    received.push(hit.get().clone());
+                }
+                let _correlation_id = rpc.await??;
+                drive_worker.stop();
+
+                assert_eq!(received.len(), 2);
+                assert_eq!(received[0].needle_index, 0);
+                assert_eq!(
+                    received[0].path.as_str(),
+                    r"C:\Archive\Clip [yt_dQw4w9WgXcQ].mkv"
+                );
+                assert_eq!(received[1].needle_index, 2);
+                assert_eq!(
+                    received[1].path.as_str(),
+                    r"C:\Archive\Post [x_1893204912345678901].json"
+                );
+                Ok(())
+            })
+            .await
     }
 }

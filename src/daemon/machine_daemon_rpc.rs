@@ -8,6 +8,8 @@ use crate::daemon::StatusRequest;
 use crate::daemon::StatusResponse;
 use crate::daemon::UsnJournalRequest;
 use crate::daemon::UsnJournalStatus;
+use crate::query::BatchLookupHit;
+use crate::query::BatchLookupRequest;
 use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
 use crate::sync::SyncPlan;
@@ -28,6 +30,14 @@ pub trait MachineDaemonRpc {
         &self,
         query_plan: QueryPlan,
         rows: vox::Tx<QueryResultRow>,
+        logs: vox::Tx<DaemonLogWireEvent>,
+        cancel: vox::Rx<u8>,
+    ) -> Result<CorrelationId, MachineError>;
+
+    async fn query_batch(
+        &self,
+        request: BatchLookupRequest,
+        hits: vox::Tx<BatchLookupHit>,
         logs: vox::Tx<DaemonLogWireEvent>,
         cancel: vox::Rx<u8>,
     ) -> Result<CorrelationId, MachineError>;

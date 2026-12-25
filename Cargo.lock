@@ -2263,6 +2263,7 @@ dependencies = [
 name = "teamy-mft"
 version = "0.7.1"
 dependencies = [
+ "aho-corasick",
  "arbitrary",
  "async-stream",
  "bytes",

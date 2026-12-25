@@ -115,6 +115,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for QueryWarningCounte
     }
 }
 
+mod batch;
 mod drive_selection;
 mod execution;
 mod overlays;

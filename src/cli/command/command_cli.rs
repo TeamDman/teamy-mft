@@ -4,6 +4,7 @@ use crate::cli::command::list_paths::ListPathsArgs;
 use crate::cli::command::r#move::MoveArgs;
 use crate::cli::command::protection::ProtectionArgs;
 use crate::cli::command::query::QueryArgs;
+use crate::cli::command::query_batch::QueryBatchArgs;
 use crate::cli::command::service::ServiceArgs;
 use crate::cli::command::status::StatusArgs;
 use crate::cli::command::sync::SyncArgs;
@@ -40,6 +41,8 @@ pub enum Command {
     Status(StatusArgs),
     /// Query indexed file paths (substring match) across cached `.mft_search_index` files
     Query(QueryArgs),
+    /// Resolve many identifiers or needles in one batched MFT lookup
+    QueryBatch(QueryBatchArgs),
     /// Launch the Windows tray icon for daemon log replay and live follow
     Tray(TrayArgs),
 }
@@ -72,6 +75,7 @@ impl Command {
             Command::Fsutil(args) => args.invoke(console_pid, &cancellation_scope),
             Command::Status(args) => args.invoke(&cancellation_scope),
             Command::Query(args) => args.invoke_and_print(&cancellation_scope),
+            Command::QueryBatch(args) => args.invoke(&cancellation_scope),
             Command::Tray(args) => args.invoke(),
         }
     }

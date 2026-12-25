@@ -4,6 +4,7 @@ pub mod list_paths;
 pub mod r#move;
 pub mod protection;
 pub mod query;
+pub mod query_batch;
 pub mod service;
 pub mod status;
 pub mod sync;

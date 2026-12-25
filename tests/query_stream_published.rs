@@ -16,6 +16,9 @@ mod tests {
     use super::*;
     use daemon::*;
     use facet::Facet;
+    use query::BatchLookupHit;
+    use query::BatchLookupMode;
+    use query::BatchLookupRequest;
     use query::QueryFilterRuleLine;
     use query::QueryLimit;
     use query::QueryPlan;
@@ -180,6 +183,26 @@ mod tests {
             logs.send(sample_log()).await.unwrap();
             logs.close(Vec::new().into()).await.unwrap();
             assert_eq!(*cancel.recv().await.unwrap().unwrap().get(), 7);
+            Ok(correlation_id())
+        }
+
+        async fn query_batch(
+            &self,
+            request: BatchLookupRequest,
+            hits: vox::Tx<BatchLookupHit>,
+            logs: vox::Tx<DaemonLogWireEvent>,
+            _cancel: vox::Rx<u8>,
+        ) -> Result<CorrelationId, MachineError> {
+            assert_eq!(request.mode, BatchLookupMode::BracketedToken);
+            hits.send(BatchLookupHit {
+                needle_index: 0,
+                path: r"C:\Archive\Video [yt_dQw4w9WgXcQ].mkv".to_owned().into(),
+                has_deleted_entries: false,
+            })
+            .await
+            .unwrap();
+            hits.close(Vec::new().into()).await.unwrap();
+            logs.close(Vec::new().into()).await.unwrap();
             Ok(correlation_id())
         }
     }
@@ -358,5 +381,84 @@ mod tests {
         })
         .await
         .expect("USN journal RPC must complete without drive access");
+    }
+
+    #[tokio::test]
+    async fn actual_query_batch_schema_and_rpc_roundtrip() {
+        let descriptor = actual_rpc::machine_daemon_rpc_service_descriptor();
+        let method = descriptor
+            .methods
+            .iter()
+            .find(|method| method.method_name == "query_batch")
+            .unwrap();
+        assert_ne!(
+            vox_types::SchemaSendTracker::plan_for_method_args(method)
+                .unwrap()
+                .to_payload()
+                .0,
+            Vec::new()
+        );
+        for shape in [
+            BatchLookupMode::SHAPE,
+            BatchLookupRequest::SHAPE,
+            BatchLookupHit::SHAPE,
+        ] {
+            assert_ne!(
+                vox_types::SchemaSendTracker::plan_for_shape(shape)
+                    .unwrap()
+                    .to_payload()
+                    .0,
+                Vec::new()
+            );
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (client_link, server_link) = vox::memory_link_pair(16);
+            let server = tokio::spawn(async move {
+                vox::acceptor_on(server_link)
+                    .on_lane(MachineDaemonRpcDispatcher::new(Service::default()))
+                    .establish_connection()
+                    .await
+                    .unwrap()
+            });
+            let client = vox::initiator_on(client_link)
+                .establish::<MachineDaemonRpcClient>()
+                .await
+                .unwrap();
+            let _guard = server.await.unwrap();
+            let (hits_tx, mut hits_rx) = vox::channel::<BatchLookupHit>();
+            let (logs_tx, mut logs_rx) = vox::channel::<DaemonLogWireEvent>();
+            let (_cancel_tx, cancel_rx) = vox::channel::<u8>();
+            let hits = tokio::spawn(async move {
+                let hit = hits_rx.recv().await.unwrap().unwrap().get().clone();
+                assert!(hits_rx.recv().await.unwrap().is_none());
+                hit
+            });
+            let logs = tokio::spawn(async move {
+                assert!(logs_rx.recv().await.unwrap().is_none());
+            });
+            let request = BatchLookupRequest {
+                needles: vec![String::from("dQw4w9WgXcQ")],
+                mode: BatchLookupMode::BracketedToken,
+                case_sensitive: true,
+                ..Default::default()
+            };
+            let result = client
+                .query_batch(request, hits_tx, logs_tx, cancel_rx)
+                .await
+                .unwrap();
+            assert_eq!(result, correlation_id());
+            assert_eq!(
+                hits.await.unwrap(),
+                BatchLookupHit {
+                    needle_index: 0,
+                    path: r"C:\Archive\Video [yt_dQw4w9WgXcQ].mkv".to_owned().into(),
+                    has_deleted_entries: false,
+                }
+            );
+            logs.await.unwrap();
+        })
+        .await
+        .expect("query_batch RPC must complete without daemon/index access");
     }
 }

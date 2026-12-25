@@ -16,6 +16,8 @@ pub use crate::daemon::UsnJournalRequest;
 pub use crate::daemon::UsnJournalStatus;
 use crate::machine::MachineConfig;
 use crate::machine::daemon_log::DaemonLogWireEvent;
+use crate::query::BatchLookupHit;
+use crate::query::BatchLookupRequest;
 use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
 pub use crate::sync::SyncPlan;
@@ -85,6 +87,22 @@ pub fn query_stream(
 ) -> eyre::Result<CorrelationId> {
     with_client(config, "query_stream", move |client| async move {
         client.query_stream(query_plan, rows, logs, cancel).await
+    })
+}
+
+/// # Errors
+///
+/// Returns an error if the daemon transport cannot be reached or the call fails outside
+/// the daemon's structured machine error contract.
+pub fn query_batch_stream(
+    config: &MachineConfig,
+    request: BatchLookupRequest,
+    hits: vox::Tx<BatchLookupHit>,
+    logs: vox::Tx<DaemonLogWireEvent>,
+    cancel: vox::Rx<u8>,
+) -> eyre::Result<CorrelationId> {
+    with_client(config, "query_batch", move |client| async move {
+        client.query_batch(request, hits, logs, cancel).await
     })
 }
 

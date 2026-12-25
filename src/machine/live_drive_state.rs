@@ -11,10 +11,14 @@ use crate::machine::config::current_unix_ms;
 use crate::machine::config::save_checkpoint;
 use crate::machine::ipc::MachineError;
 use crate::machine::usn::VolumeUsnJournalHandle;
+use crate::query::BatchLookupHit;
+use crate::query::BatchLookupRequest;
 use crate::query::Pathlike;
 use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
 use crate::query::QueryRowFilter;
+use crate::query::QueryScope;
+use crate::query::visit_merged_batch_lookup_hits;
 use crate::query::visit_merged_parsed_search_index_rows;
 use crate::search_index::IndexState;
 use crate::search_index::IndexedDriveDelta;
@@ -398,6 +402,53 @@ impl LiveDriveState {
                 },
             )?;
             Ok(rows)
+        })();
+        result.map_err(|error| MachineError::degraded(format!("{error:#}")))
+    }
+
+    /// Resolve a multi-needle [`BatchLookupRequest`] against this drive's cached base and
+    /// live overlay indexes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the base or overlay batch lookup fails.
+    #[instrument(level = "debug", skip_all, fields(drive = %self.drive_letter, needles = request.needles.len()))]
+    pub(crate) fn query_batch(
+        &mut self,
+        request: &BatchLookupRequest,
+        scopes: &[QueryScope],
+        cancel: &CancellationScope,
+    ) -> Result<Vec<BatchLookupHit>, MachineError> {
+        if cancel.is_cancelled() || request.needles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let result = (|| -> eyre::Result<Vec<BatchLookupHit>> {
+            self.ensure_overlay_cache(cancel)?;
+            let base = ParsedSearchIndex::from_cached_layout(
+                self.base_index.bytes(),
+                self.base_layout.clone(),
+            )?;
+            let overlay = ParsedSearchIndex::from_cached_layout(
+                self.overlay_index_bytes_cache
+                    .as_deref()
+                    .wrap_err("Missing overlay cache")?,
+                self.overlay_layout_cache
+                    .clone()
+                    .wrap_err("Missing overlay layout cache")?,
+            )?;
+            let mut hits = Vec::new();
+            let _ = visit_merged_batch_lookup_hits(
+                &base,
+                Some(&overlay),
+                request,
+                scopes,
+                Some(cancel),
+                |hit| {
+                    hits.push(hit);
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+            Ok(hits)
         })();
         result.map_err(|error| MachineError::degraded(format!("{error:#}")))
     }

@@ -1,3 +1,7 @@
+mod batch_lookup_hit;
+mod batch_lookup_mode;
+mod batch_lookup_query;
+mod batch_lookup_request;
 mod query_filter_rule_line;
 mod query_filter_rules;
 mod query_group;
@@ -16,6 +20,11 @@ mod rule_directive;
 mod search_index_query;
 
 pub use crate::domain::Pathlike;
+pub use batch_lookup_hit::BatchLookupHit;
+pub use batch_lookup_mode::BatchLookupMode;
+pub(crate) use batch_lookup_query::visit_drive_batch_lookup_hits;
+pub(crate) use batch_lookup_query::visit_merged_batch_lookup_hits;
+pub use batch_lookup_request::BatchLookupRequest;
 pub use query_filter_rule_line::QueryFilterRuleLine;
 pub use query_filter_rules::QueryFilterRules;
 pub use query_group::QueryGroup;

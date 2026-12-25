@@ -11,6 +11,7 @@ keywords = ["mft", "ntfs", "cli"]
 categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
+aho-corasick = "1.1.4"
 arbitrary = { version = "1.4.1", features = ["derive"] }
 color-eyre = "0.6"
 bytes = "1.10.1"
