@@ -10,6 +10,9 @@ use teamy_cancellation::CancellationScope;
 use tracing::info_span;
 use zerotrie::ZeroTriePerfectHash;
 
+pub mod bracketed_tokens;
+mod cached_search_index_layout;
+mod extension_byte_span;
 mod parse_mode;
 mod parsed_search_index;
 mod search_index_body_prefix;
@@ -24,7 +27,10 @@ mod search_index_path_segment_view;
 mod search_index_posting_iter;
 mod search_index_row_iter;
 mod search_index_serialization_tables;
+mod segment_byte_span;
 
+pub use cached_search_index_layout::CachedSearchIndexLayout;
+use extension_byte_span::ExtensionByteSpan;
 use parse_mode::ParseMode;
 pub use parsed_search_index::ParsedSearchIndex;
 use search_index_body_prefix::SearchIndexBodyPrefix;
@@ -39,8 +45,9 @@ pub use search_index_path_segment_view::SearchIndexPathSegmentView;
 pub use search_index_posting_iter::SearchIndexPostingIter;
 pub use search_index_row_iter::SearchIndexRowIter;
 use search_index_serialization_tables::SearchIndexSerializationTables;
+use segment_byte_span::SegmentByteSpan;
 
-const SEARCH_INDEX_BODY_PREFIX_LEN: usize = 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4;
+const SEARCH_INDEX_BODY_PREFIX_LEN: usize = 13 * 4;
 const SEARCH_INDEX_SEGMENT_LEN_PREFIX: usize = 4 + 4;
 const SEARCH_INDEX_EXTENSION_SUFFIX_LEN_PREFIX: usize = 4;
 const SEARCH_INDEX_TRIGRAM_LEN: usize = 3;
@@ -72,7 +79,8 @@ impl<'a> SearchIndexBytes<'a> {
     /// Returns an error if the index body is truncated, malformed, or contains
     /// invalid UTF-8 payloads.
     pub fn parse(&self) -> eyre::Result<ParsedSearchIndex<'a>> {
-        self.parse_body(ParseMode::Validated)
+        let layout = self.parse_cached_layout(ParseMode::Validated)?;
+        ParsedSearchIndex::from_cached_layout(self.bytes, layout)
     }
 
     /// # Errors
@@ -82,7 +90,18 @@ impl<'a> SearchIndexBytes<'a> {
     /// validation passes and is intended for trusted query-time reads of
     /// search indexes written by this binary.
     pub fn parse_trusted_for_query(&self) -> eyre::Result<ParsedSearchIndex<'a>> {
-        self.parse_body(ParseMode::Trusted)
+        let layout = self.parse_cached_layout(ParseMode::Trusted)?;
+        ParsedSearchIndex::from_cached_layout(self.bytes, layout)
+    }
+
+    /// Parse and return a lifetime-free [`CachedSearchIndexLayout`] suitable for caching across
+    /// repeated queries on the same mapped index buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index header, body prefix, or table bounds are malformed.
+    pub fn parse_trusted_layout(&self) -> eyre::Result<CachedSearchIndexLayout> {
+        self.parse_cached_layout(ParseMode::Trusted)
     }
 
     /// # Errors
@@ -188,7 +207,7 @@ impl<'a> SearchIndexBytes<'a> {
     /// Returns an error if the index body is truncated, malformed, or contains
     /// invalid UTF-8 payloads.
     pub fn row_views(&self) -> eyre::Result<SearchIndexRowIter<'a>> {
-        Ok(self.parse_body(ParseMode::Validated)?.row_views())
+        Ok(self.parse()?.row_views())
     }
 
     /// # Errors
@@ -196,17 +215,21 @@ impl<'a> SearchIndexBytes<'a> {
     /// Returns an error if the index body cannot be parsed or `row_index` is
     /// out of bounds.
     pub fn row_view(&self, row_index: usize) -> eyre::Result<SearchIndexPathRowView<'a>> {
-        self.parse_body(ParseMode::Validated)?.row_view(row_index)
+        self.parse()?.row_view(row_index)
     }
 
     /// # Errors
     ///
     /// Returns an error if the index body cannot be parsed.
     pub fn trie(&self) -> eyre::Result<&'a ZeroTriePerfectHash<[u8]>> {
-        Ok(self.parse_body(ParseMode::Validated)?.trie())
+        Ok(self.parse()?.trie())
     }
 
-    fn parse_body(&self, mode: ParseMode) -> eyre::Result<ParsedSearchIndex<'a>> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parsing keeps the sequential section cursor and layout verification in one visible procedure"
+    )]
+    fn parse_cached_layout(&self, mode: ParseMode) -> eyre::Result<CachedSearchIndexLayout> {
         let header = {
             let _span = info_span!("parse_search_index_header").entered();
             self.header()?
@@ -232,13 +255,13 @@ impl<'a> SearchIndexBytes<'a> {
             SearchIndexBodyPrefix::parse(self.bytes, body_start)?
         };
         let mut cursor = body_prefix.cursor;
-        let segments = {
+        let segment_spans = {
             let _span = info_span!("parse_search_index_segments").entered();
-            self.parse_segments(&mut cursor, body_prefix.segment_count, mode)?
+            self.parse_segment_spans(&mut cursor, body_prefix.segment_count, mode)?
         };
-        let extension_suffixes = {
+        let extension_spans = {
             let _span = info_span!("parse_search_index_extensions").entered();
-            self.parse_extension_suffixes(&mut cursor, body_prefix.extension_count, mode)?
+            self.parse_extension_spans(&mut cursor, body_prefix.extension_count, mode)?
         };
         let trigrams = {
             let _span = info_span!("parse_search_index_trigrams").entered();
@@ -251,64 +274,76 @@ impl<'a> SearchIndexBytes<'a> {
                 cursor,
                 SearchIndexLayoutCounts {
                     segments: body_prefix.segment_count,
+                    normalized_segments: body_prefix.normalized_segment_count,
                     extensions: body_prefix.extension_count,
                     trigrams: body_prefix.trigram_count,
+                    bracketed_tokens: body_prefix.bracketed_token_count,
                     path_nodes: body_prefix.path_node_count,
                     terminals: terminal_count,
                     posting_row_ids: body_prefix.posting_row_id_count,
+                    normalized_segment_ids: body_prefix.normalized_segment_id_count,
                     extension_posting_row_ids: body_prefix.extension_posting_row_id_count,
                     trigram_posting_segment_ids: body_prefix.trigram_posting_segment_id_count,
+                    bracketed_token_posting_row_ids: body_prefix
+                        .bracketed_token_posting_row_id_count,
                 },
             )?
         };
-        let path_node_offset = layout.path_node;
-        let terminal_offset = layout.terminal;
-        let posting_range_offset = layout.posting_range;
-        let posting_row_id_offset = layout.posting_row_id;
-        let extension_posting_range_offset = layout.extension_posting_range;
-        let extension_posting_row_id_offset = layout.extension_posting_row_id;
-        let trigram_posting_range_offset = layout.trigram_posting_range;
-        let trigram_posting_segment_id_offset = layout.trigram_posting_segment_id;
-        let end = layout.end;
-        if end != self.bytes.len() {
+        if layout.end != self.bytes.len() {
             bail!(
                 "Corrupt search index: expected {} bytes total from encoded section counts, found {}",
-                end,
+                layout.end,
                 self.bytes.len()
             );
         }
 
         if mode.should_validate() {
-            layout.validate(self.bytes, &body_prefix, terminal_count, &segments)?;
+            layout.validate(
+                self.bytes,
+                &body_prefix,
+                terminal_count,
+                segment_spans.len(),
+            )?;
         }
 
-        Ok(ParsedSearchIndex {
-            bytes: self.bytes,
-            trie_bytes: body_prefix.trie_bytes,
-            segments,
-            extension_suffixes,
+        Ok(CachedSearchIndexLayout {
+            expected_bytes_len: self.bytes.len(),
+            trie_start: body_prefix.trie_start,
+            trie_len: body_prefix.trie_len,
+            bracketed_token_trie_start: body_prefix.bracketed_token_trie_start,
+            bracketed_token_trie_len: body_prefix.bracketed_token_trie_len,
+            segment_spans,
+            extension_spans,
             trigrams,
-            path_node_offset,
-            terminal_offset,
+            normalized_segment_count: body_prefix.normalized_segment_count,
+            bracketed_token_count: body_prefix.bracketed_token_count,
+            path_node_offset: layout.path_node,
+            terminal_offset: layout.terminal,
             terminal_count,
-            posting_range_offset,
-            posting_row_id_offset,
+            posting_range_offset: layout.posting_range,
+            posting_row_id_offset: layout.posting_row_id,
             posting_row_id_count: body_prefix.posting_row_id_count,
-            extension_posting_range_offset,
-            extension_posting_row_id_offset,
+            normalized_segment_range_offset: layout.normalized_segment_range,
+            normalized_segment_id_offset: layout.normalized_segment_id,
+            normalized_segment_id_count: body_prefix.normalized_segment_id_count,
+            extension_posting_range_offset: layout.extension_posting_range,
+            extension_posting_row_id_offset: layout.extension_posting_row_id,
             extension_posting_row_id_count: body_prefix.extension_posting_row_id_count,
-            trigram_posting_range_offset,
-            trigram_posting_segment_id_offset,
+            trigram_posting_range_offset: layout.trigram_posting_range,
+            trigram_posting_segment_id_offset: layout.trigram_posting_segment_id,
             trigram_posting_segment_id_count: body_prefix.trigram_posting_segment_id_count,
+            bracketed_token_posting_range_offset: layout.bracketed_token_posting_range,
+            bracketed_token_posting_row_id_offset: layout.bracketed_token_posting_row_id,
+            bracketed_token_posting_row_id_count: body_prefix.bracketed_token_posting_row_id_count,
         })
     }
 
-    fn parse_segments(
+    fn parse_segment_spans(
         &self,
         cursor: &mut usize,
         segment_count: usize,
         mode: ParseMode,
-    ) -> eyre::Result<Arc<[SearchIndexPathSegmentView<'a>]>> {
+    ) -> eyre::Result<Arc<[SegmentByteSpan]>> {
         let mut segments = Vec::with_capacity(segment_count);
         for segment_index in 0..segment_count {
             if self.bytes.len() < *cursor + SEARCH_INDEX_SEGMENT_LEN_PREFIX {
@@ -318,10 +353,11 @@ impl<'a> SearchIndexBytes<'a> {
                 );
             }
 
-            let display_len = Self::read_u32(self.bytes, cursor) as usize;
-            let normalized_len = Self::read_u32(self.bytes, cursor) as usize;
-            let display_end = *cursor + display_len;
-            let normalized_end = display_end + normalized_len;
+            let display_len = Self::read_u32(self.bytes, cursor);
+            let normalized_len = Self::read_u32(self.bytes, cursor);
+            let display_start = *cursor;
+            let display_end = display_start + display_len as usize;
+            let normalized_end = display_end + normalized_len as usize;
             if normalized_end > self.bytes.len() {
                 bail!(
                     "Corrupt search index: truncated segment payload at segment {}",
@@ -329,39 +365,35 @@ impl<'a> SearchIndexBytes<'a> {
                 );
             }
 
-            let display_bytes = &self.bytes[*cursor..display_end];
             if mode.should_validate() {
-                std::str::from_utf8(display_bytes).wrap_err_with(|| {
-                    format!("Invalid UTF-8 display segment payload at segment {segment_index}")
-                })?;
+                std::str::from_utf8(&self.bytes[display_start..display_end]).wrap_err_with(
+                    || format!("Invalid UTF-8 display segment payload at segment {segment_index}"),
+                )?;
+                std::str::from_utf8(&self.bytes[display_end..normalized_end]).wrap_err_with(
+                    || {
+                        format!(
+                            "Invalid UTF-8 normalized segment payload at segment {segment_index}"
+                        )
+                    },
+                )?;
             }
-            let normalized_bytes = &self.bytes[display_end..normalized_end];
-            let normalized = if mode.should_validate() {
-                std::str::from_utf8(normalized_bytes).wrap_err_with(|| {
-                    format!("Invalid UTF-8 normalized segment payload at segment {segment_index}")
-                })?
-            } else {
-                // SAFETY: trusted query parsing is only used for search indexes
-                // written by this binary, which serializes normalized path
-                // segments from valid Rust `str` values.
-                unsafe { std::str::from_utf8_unchecked(normalized_bytes) }
-            };
-            segments.push(SearchIndexPathSegmentView {
-                display_bytes,
-                normalized,
+            segments.push(SegmentByteSpan {
+                display_start,
+                display_len,
+                normalized_len,
             });
             *cursor = normalized_end;
         }
 
-        Ok(Arc::<[SearchIndexPathSegmentView<'a>]>::from(segments))
+        Ok(Arc::<[SegmentByteSpan]>::from(segments))
     }
 
-    fn parse_extension_suffixes(
+    fn parse_extension_spans(
         &self,
         cursor: &mut usize,
         extension_count: usize,
         mode: ParseMode,
-    ) -> eyre::Result<Arc<[SearchIndexExtensionSuffixView<'a>]>> {
+    ) -> eyre::Result<Arc<[ExtensionByteSpan]>> {
         let mut extension_suffixes = Vec::with_capacity(extension_count);
         for extension_index in 0..extension_count {
             if self.bytes.len() < *cursor + SEARCH_INDEX_EXTENSION_SUFFIX_LEN_PREFIX {
@@ -371,8 +403,9 @@ impl<'a> SearchIndexBytes<'a> {
                 );
             }
 
-            let normalized_len = Self::read_u32(self.bytes, cursor) as usize;
-            let normalized_end = *cursor + normalized_len;
+            let normalized_len = Self::read_u32(self.bytes, cursor);
+            let normalized_start = *cursor;
+            let normalized_end = normalized_start + normalized_len as usize;
             if normalized_end > self.bytes.len() {
                 bail!(
                     "Corrupt search index: truncated extension suffix payload at index {}",
@@ -380,27 +413,24 @@ impl<'a> SearchIndexBytes<'a> {
                 );
             }
 
-            let normalized_bytes = &self.bytes[*cursor..normalized_end];
-            let normalized_suffix = if mode.should_validate() {
-                std::str::from_utf8(normalized_bytes).wrap_err_with(|| {
-                    format!(
-                        "Invalid UTF-8 normalized extension suffix payload at index {extension_index}"
-                    )
-                })?
-            } else {
-                // SAFETY: trusted query parsing is only used for search indexes
-                // written by this binary, which serializes normalized suffixes
-                // from valid Rust `str` values.
-                unsafe { std::str::from_utf8_unchecked(normalized_bytes) }
-            };
+            if mode.should_validate() {
+                std::str::from_utf8(&self.bytes[normalized_start..normalized_end]).wrap_err_with(
+                    || {
+                        format!(
+                            "Invalid UTF-8 normalized extension suffix payload at index {extension_index}"
+                        )
+                    },
+                )?;
+            }
 
-            extension_suffixes.push(SearchIndexExtensionSuffixView { normalized_suffix });
+            extension_suffixes.push(ExtensionByteSpan {
+                normalized_start,
+                normalized_len,
+            });
             *cursor = normalized_end;
         }
 
-        Ok(Arc::<[SearchIndexExtensionSuffixView<'a>]>::from(
-            extension_suffixes,
-        ))
+        Ok(Arc::<[ExtensionByteSpan]>::from(extension_suffixes))
     }
 
     fn parse_trigrams(
@@ -428,11 +458,13 @@ impl<'a> SearchIndexBytes<'a> {
 
         Ok(Arc::<[[u8; SEARCH_INDEX_TRIGRAM_LEN]]>::from(trigrams))
     }
+
     pub(super) fn read_u32(bytes: &[u8], cursor: &mut usize) -> u32 {
         let value = Self::read_u32_at(bytes, *cursor);
         *cursor += 4;
         value
     }
+
     pub(super) fn read_u32_at(bytes: &[u8], offset: usize) -> u32 {
         u32::from_le_bytes([
             bytes[offset],

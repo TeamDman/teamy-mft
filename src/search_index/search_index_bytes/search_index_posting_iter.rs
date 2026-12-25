@@ -9,6 +9,13 @@ pub struct SearchIndexPostingIter<'a> {
     pub(super) remaining_rows: usize,
 }
 
+impl SearchIndexPostingIter<'_> {
+    #[must_use]
+    pub fn remaining_len(&self) -> usize {
+        self.remaining_rows
+    }
+}
+
 impl Iterator for SearchIndexPostingIter<'_> {
     type Item = u32;
 
@@ -22,4 +29,10 @@ impl Iterator for SearchIndexPostingIter<'_> {
         self.remaining_rows -= 1;
         Some(row_id)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining_rows, Some(self.remaining_rows))
+    }
 }
+
+impl ExactSizeIterator for SearchIndexPostingIter<'_> {}

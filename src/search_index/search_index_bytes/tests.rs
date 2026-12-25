@@ -213,7 +213,7 @@ fn segment_dictionary_and_parent_chain_roundtrip() -> eyre::Result<()> {
 }
 
 #[test]
-fn snapshot_small_index_bytes_v8_roundtrips() -> eyre::Result<()> {
+fn snapshot_small_index_bytes_v9_roundtrips() -> eyre::Result<()> {
     let rows = vec![SearchIndexPathRow {
         path: String::from(VIRTUAL_SNAPSHOT_TEST_PATH).into(),
         has_deleted_entries: false,
@@ -286,7 +286,7 @@ fn trusted_query_parse_matches_validated_parse_for_well_formed_index() -> eyre::
     let trusted = search_index_bytes.parse_trusted_for_query()?;
 
     assert_eq!(validated.row_count(), trusted.row_count());
-    assert_eq!(validated.segments().len(), trusted.segments().len());
+    assert_eq!(validated.segment_count(), trusted.segment_count());
     assert_eq!(
         validated
             .extension_postings(".jar")?
@@ -451,10 +451,125 @@ fn trigram_postings_group_segments_by_normalized_trigram() -> eyre::Result<()> {
     Ok(())
 }
 
+#[test]
+fn normalized_segment_trie_groups_all_display_casing_variants() -> eyre::Result<()> {
+    let rows = vec![
+        SearchIndexPathRow {
+            path: String::from("C:\\Repo\\README.md").into(),
+            has_deleted_entries: false,
+        },
+        SearchIndexPathRow {
+            path: String::from("C:\\Other\\readme.md").into(),
+            has_deleted_entries: false,
+        },
+        SearchIndexPathRow {
+            path: String::from("C:\\Third\\ReadMe.MD").into(),
+            has_deleted_entries: false,
+        },
+    ];
+
+    let bytes = SearchIndexBytesMut::from_rows(
+        SearchIndexHeader::new(
+            DriveLetter::C,
+            Information::new::<byte>(123),
+            rows.len() as u64,
+        ),
+        &rows,
+    )?
+    .into_inner()?;
+    let parsed = SearchIndexBytes::new(&bytes).parse()?;
+
+    let segment_ids = parsed
+        .segment_ids_for_normalized("readme.md")?
+        .expect("readme.md should exist in normalized segment trie")
+        .collect::<Vec<_>>();
+    assert_eq!(segment_ids.len(), 3);
+    assert!(parsed.segment_ids_for_normalized("missing.md")?.is_none());
+
+    let cached_layout = SearchIndexBytes::new(&bytes).parse_trusted_layout()?;
+    let rebound = ParsedSearchIndex::from_cached_layout(&bytes, cached_layout)?;
+    assert_eq!(
+        rebound
+            .segment_ids_for_normalized("readme.md")?
+            .map(Iterator::collect::<Vec<_>>),
+        Some(segment_ids)
+    );
+    Ok(())
+}
+
+#[test]
+fn bracketed_token_postings_index_raw_and_prefixed_ids() -> eyre::Result<()> {
+    let rows = vec![
+        SearchIndexPathRow {
+            path: String::from("I:\\YouTube\\Song [yt_dQw4w9WgXcQ].mkv").into(),
+            has_deleted_entries: false,
+        },
+        SearchIndexPathRow {
+            path: String::from("D:\\Legacy\\Song [dQw4w9WgXcQ].mp4").into(),
+            has_deleted_entries: false,
+        },
+        SearchIndexPathRow {
+            path: String::from(
+                "G:\\State\\events\\x\\18\\1893204912345678901\\20261225T050000Z.dl.completed.[x_1893204912345678901].json",
+            )
+            .into(),
+            has_deleted_entries: false,
+        },
+        SearchIndexPathRow {
+            path: String::from("C:\\Archive\\Clip [ig_C8xYz_12345].mp4").into(),
+            has_deleted_entries: false,
+        },
+    ];
+
+    let bytes = SearchIndexBytesMut::from_rows(
+        SearchIndexHeader::new(
+            DriveLetter::C,
+            Information::new::<byte>(123),
+            rows.len() as u64,
+        ),
+        &rows,
+    )?
+    .into_inner()?;
+    let parsed = SearchIndexBytes::new(&bytes).parse()?;
+
+    assert_eq!(
+        parsed
+            .bracketed_token_postings("yt_dqw4w9wgxcq")?
+            .map(Iterator::collect::<Vec<_>>),
+        Some(vec![0])
+    );
+    assert_eq!(
+        parsed
+            .bracketed_token_postings("dqw4w9wgxcq")?
+            .map(Iterator::collect::<Vec<_>>),
+        Some(vec![0, 1])
+    );
+    assert_eq!(
+        parsed
+            .bracketed_token_postings("x_1893204912345678901")?
+            .map(Iterator::collect::<Vec<_>>),
+        Some(vec![2])
+    );
+    assert_eq!(
+        parsed
+            .bracketed_token_postings("1893204912345678901")?
+            .map(Iterator::collect::<Vec<_>>),
+        Some(vec![2])
+    );
+    assert_eq!(
+        parsed
+            .bracketed_token_postings("c8xyz_12345")?
+            .map(Iterator::collect::<Vec<_>>),
+        Some(vec![3])
+    );
+    assert!(parsed.bracketed_token_postings("doesnotexist")?.is_none());
+
+    Ok(())
+}
+
 fn segment_id_for(parsed: &ParsedSearchIndex<'_>, normalized: &str) -> eyre::Result<u32> {
     let segment_id = parsed
-        .segments()
-        .iter()
+        .segment_views()
         .position(|segment| segment.normalized == normalized)
         .wrap_err_with(|| format!("missing segment {normalized}"))?;
     Ok(u32::try_from(segment_id)?)

@@ -31,16 +31,12 @@ fn matching_row_indices_for_scope_component(
     parsed_index: &ParsedSearchIndex<'_>,
     normalized_component: &str,
 ) -> eyre::Result<MatchingRowIndices> {
+    let Some(segment_ids) = parsed_index.segment_ids_for_normalized(normalized_component)? else {
+        return Ok(MatchingRowIndices::RowIndices(Vec::new()));
+    };
     let mut row_indices = Vec::new();
 
-    for (segment_id, segment) in parsed_index.segments().iter().enumerate() {
-        if segment.normalized != normalized_component {
-            continue;
-        }
-
-        let segment_id = u32::try_from(segment_id).wrap_err_with(|| {
-            format!("Segment id {segment_id} does not fit into u32 for scope candidate lookup")
-        })?;
+    for segment_id in segment_ids {
         row_indices.extend(parsed_index.postings(segment_id)?);
     }
 

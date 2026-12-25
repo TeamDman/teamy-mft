@@ -76,6 +76,10 @@ pub fn matching_row_indices_for_rule(
         });
     }
 
+    if let QueryRule::EqualsCaseInsensitive(needle) = rule {
+        return exact_terminal_matching_row_indices(parsed_index, needle.normalized_str());
+    }
+
     if rule.matches_only_terminal_segment() {
         return terminal_matching_row_indices_for_rule(parsed_index, rule);
     }
@@ -99,6 +103,28 @@ pub fn matching_row_indices_for_rule(
     });
 
     Ok(MatchingRowIndices::RowIndices(row_indices))
+}
+
+fn exact_terminal_matching_row_indices(
+    parsed_index: &ParsedSearchIndex<'_>,
+    normalized_exact: &str,
+) -> eyre::Result<MatchingRowIndices> {
+    info_span!("match_exact_terminal_segment_via_trie").in_scope(|| {
+        let Some(segment_ids) = parsed_index.segment_ids_for_normalized(normalized_exact)? else {
+            return Ok(MatchingRowIndices::RowIndices(Vec::new()));
+        };
+        let mut row_indices = Vec::new();
+        for segment_id in segment_ids {
+            for row_index in parsed_index.postings(segment_id)? {
+                if parsed_index.row_terminal_segment_id(row_index)? == segment_id {
+                    row_indices.push(row_index);
+                }
+            }
+        }
+        row_indices.sort_unstable();
+        row_indices.dedup();
+        Ok(MatchingRowIndices::RowIndices(row_indices))
+    })
 }
 
 fn terminal_matching_row_indices_for_rule(
@@ -135,33 +161,32 @@ fn matching_segment_ids_for_rule(
     if let Some(trigrams) = rule.normalized_contains_trigrams() {
         let candidate_segment_ids = {
             let _span = info_span!("collect_trigram_segment_candidates").entered();
-            let mut candidate_segment_ids: Option<Vec<u32>> = None;
-
+            let mut trigram_metas = Vec::with_capacity(trigrams.len());
             for trigram in trigrams {
-                let Some(iter) = parsed_index.trigram_postings(trigram)? else {
+                let Some(meta) = parsed_index.trigram_posting_meta(trigram)? else {
                     return Ok(Vec::new());
                 };
+                trigram_metas.push(meta);
+            }
+            trigram_metas.sort_unstable_by_key(|&(_, posting_len)| posting_len);
 
-                let mut trigram_segment_ids = iter.collect::<Vec<_>>();
-                trigram_segment_ids.sort_unstable();
-                trigram_segment_ids.dedup();
+            let mut metas = trigram_metas.into_iter();
+            let Some((rarest_trigram_index, _)) = metas.next() else {
+                return Ok(Vec::new());
+            };
+            let mut candidate_segment_ids = parsed_index
+                .trigram_postings_by_index(rarest_trigram_index)?
+                .collect::<Vec<_>>();
 
-                candidate_segment_ids = Some(match candidate_segment_ids.take() {
-                    Some(existing_segment_ids) => {
-                        intersect_sorted_ids(&existing_segment_ids, &trigram_segment_ids)
-                    }
-                    None => trigram_segment_ids,
-                });
-
-                if candidate_segment_ids
-                    .as_ref()
-                    .is_some_and(std::vec::Vec::is_empty)
-                {
+            for (trigram_index, _) in metas {
+                if candidate_segment_ids.is_empty() {
                     return Ok(Vec::new());
                 }
+                let postings = parsed_index.trigram_postings_by_index(trigram_index)?;
+                intersect_sorted_vec_with_iter_in_place(&mut candidate_segment_ids, postings);
             }
 
-            candidate_segment_ids.unwrap_or_default()
+            candidate_segment_ids
         };
 
         return info_span!("filter_trigram_segment_candidates").in_scope(|| {
@@ -181,7 +206,7 @@ fn matching_segment_ids_for_rule(
     info_span!("match_query_rule_against_segments").in_scope(|| {
         let mut matching_segment_ids = Vec::new();
 
-        for (segment_id, segment) in parsed_index.segments().iter().enumerate() {
+        for (segment_id, segment) in parsed_index.segment_views().enumerate() {
             if !rule.matches_normalized(segment.normalized) {
                 continue;
             }
@@ -196,24 +221,30 @@ fn matching_segment_ids_for_rule(
     })
 }
 
-fn intersect_sorted_ids(left: &[u32], right: &[u32]) -> Vec<u32> {
+fn intersect_sorted_vec_with_iter_in_place(
+    left: &mut Vec<u32>,
+    mut right: impl Iterator<Item = u32>,
+) {
     let mut left_index = 0;
-    let mut right_index = 0;
-    let mut intersection = Vec::with_capacity(left.len().min(right.len()));
+    let mut write_index = 0;
+    let mut right_current = right.next();
 
-    while left_index < left.len() && right_index < right.len() {
-        match left[left_index].cmp(&right[right_index]) {
+    while left_index < left.len()
+        && let Some(right_id) = right_current
+    {
+        match left[left_index].cmp(&right_id) {
             std::cmp::Ordering::Less => left_index += 1,
-            std::cmp::Ordering::Greater => right_index += 1,
+            std::cmp::Ordering::Greater => right_current = right.next(),
             std::cmp::Ordering::Equal => {
-                intersection.push(left[left_index]);
+                left[write_index] = right_id;
+                write_index += 1;
                 left_index += 1;
-                right_index += 1;
+                right_current = right.next();
             }
         }
     }
 
-    intersection
+    left.truncate(write_index);
 }
 
 fn intersect_sorted_ids_in_place(mut left: Vec<u32>, right: &[u32]) -> Vec<u32> {

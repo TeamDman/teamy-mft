@@ -1,6 +1,7 @@
 use super::NO_PARENT_NODE;
 use super::SEARCH_INDEX_TRIGRAM_LEN;
 use super::SearchIndexNodeRecord;
+use super::bracketed_tokens::for_each_bracketed_token;
 use crate::search_index::SearchIndexHeader;
 use crate::search_index::SearchIndexPathRow;
 use crate::search_index::format::SEARCH_INDEX_HEADER_LEN;
@@ -17,14 +18,21 @@ use zerotrie::ZeroTriePerfectHash;
 pub(super) struct SearchIndexSerializationTables {
     segment_entries: Vec<(String, String)>,
     postings_by_segment: Vec<Vec<u32>>,
+    segment_ids_by_normalized: Vec<Vec<u32>>,
     extension_postings_by_suffix: BTreeMap<String, Vec<u32>>,
     trigram_postings_by_trigram: BTreeMap<[u8; SEARCH_INDEX_TRIGRAM_LEN], Vec<u32>>,
+    bracketed_token_postings: Vec<Vec<u32>>,
     trie_bytes: Vec<u8>,
+    bracketed_token_trie_bytes: Vec<u8>,
     path_nodes: Vec<SearchIndexNodeRecord>,
     terminals: Vec<(u32, bool)>,
 }
 
 impl SearchIndexSerializationTables {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "collect builds all correlated index tables in a single row pass"
+    )]
     pub(super) fn collect(
         rows: &[SearchIndexPathRow],
         cancel: Option<&CancellationScope>,
@@ -32,10 +40,11 @@ impl SearchIndexSerializationTables {
         let mut segment_ids_by_display = HashMap::<String, u32>::new();
         let mut segment_entries = Vec::<(String, String)>::new();
         let mut postings_by_segment = Vec::<Vec<u32>>::new();
+        let mut segment_ids_by_normalized_map = BTreeMap::<String, Vec<u32>>::new();
         let mut extension_postings_by_suffix = BTreeMap::<String, Vec<u32>>::new();
         let mut trigram_postings_by_trigram =
             BTreeMap::<[u8; SEARCH_INDEX_TRIGRAM_LEN], Vec<u32>>::new();
-        let mut normalized_trie_entries = BTreeMap::<Vec<u8>, usize>::new();
+        let mut bracketed_token_postings_map = BTreeMap::<String, Vec<u32>>::new();
         let mut path_nodes = Vec::<SearchIndexNodeRecord>::new();
         let mut terminals = Vec::<(u32, bool)>::with_capacity(rows.len());
 
@@ -67,9 +76,10 @@ impl SearchIndexSerializationTables {
                             segment_entries.len()
                         )
                     })?;
-                    normalized_trie_entries
-                        .entry(normalized.as_bytes().to_vec())
-                        .or_insert(segment_id as usize);
+                    segment_ids_by_normalized_map
+                        .entry(normalized.clone())
+                        .or_default()
+                        .push(segment_id);
                     for trigram in Self::normalized_trigrams(&normalized) {
                         trigram_postings_by_trigram
                             .entry(trigram)
@@ -106,10 +116,16 @@ impl SearchIndexSerializationTables {
             }
 
             if let Some(terminal_segment_id) = terminal_segment_id {
+                let normalized_terminal = &segment_entries[terminal_segment_id as usize].1;
                 Self::record_terminal_extension(
-                    &segment_entries[terminal_segment_id as usize].1,
+                    normalized_terminal,
                     row_index,
                     &mut extension_postings_by_suffix,
+                );
+                Self::record_terminal_bracketed_tokens(
+                    normalized_terminal,
+                    row_index,
+                    &mut bracketed_token_postings_map,
                 );
             }
 
@@ -120,20 +136,48 @@ impl SearchIndexSerializationTables {
             row_ids.sort_unstable();
             row_ids.dedup();
         }
+        for segment_ids in trigram_postings_by_trigram.values_mut() {
+            segment_ids.sort_unstable();
+            segment_ids.dedup();
+        }
 
         if let Some(cancel) = cancel {
             cancel.bail_if_cancelled()?;
         }
-        let trie: ZeroTriePerfectHash<Vec<u8>> = normalized_trie_entries.into_iter().collect();
-        Ok(SearchIndexSerializationTables {
+        let (trie_bytes, segment_ids_by_normalized) =
+            Self::build_trie_and_postings(segment_ids_by_normalized_map);
+
+        if let Some(cancel) = cancel {
+            cancel.bail_if_cancelled()?;
+        }
+        let (bracketed_token_trie_bytes, bracketed_token_postings) =
+            Self::build_trie_and_postings(bracketed_token_postings_map);
+
+        Ok(Self {
             segment_entries,
             postings_by_segment,
+            segment_ids_by_normalized,
             extension_postings_by_suffix,
             trigram_postings_by_trigram,
-            trie_bytes: trie.into_store(),
+            bracketed_token_postings,
+            trie_bytes,
+            bracketed_token_trie_bytes,
             path_nodes,
             terminals,
         })
+    }
+
+    fn build_trie_and_postings(entries: BTreeMap<String, Vec<u32>>) -> (Vec<u8>, Vec<Vec<u32>>) {
+        let mut trie_entries = BTreeMap::<Vec<u8>, usize>::new();
+        let mut postings = Vec::with_capacity(entries.len());
+        for (index, (key, mut ids)) in entries.into_iter().enumerate() {
+            ids.sort_unstable();
+            ids.dedup();
+            trie_entries.insert(key.into_bytes(), index);
+            postings.push(ids);
+        }
+        let trie: ZeroTriePerfectHash<Vec<u8>> = trie_entries.into_iter().collect();
+        (trie.into_store(), postings)
     }
 
     fn record_terminal_extension(
@@ -152,6 +196,25 @@ impl SearchIndexSerializationTables {
                 .push(row_index);
         }
     }
+
+    fn record_terminal_bracketed_tokens(
+        normalized_terminal: &str,
+        row_index: u32,
+        bracketed_token_postings: &mut BTreeMap<String, Vec<u32>>,
+    ) {
+        if !normalized_terminal.contains('[') {
+            return;
+        }
+        for_each_bracketed_token(normalized_terminal, |token| {
+            let entry = bracketed_token_postings
+                .entry(token.to_owned())
+                .or_default();
+            if entry.last().copied() != Some(row_index) {
+                entry.push(row_index);
+            }
+        });
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "serialization writes the fixed on-disk table layout in order"
@@ -162,12 +225,15 @@ impl SearchIndexSerializationTables {
         row_count: usize,
         state_bytes: &[u8],
     ) -> eyre::Result<Vec<u8>> {
-        let SearchIndexSerializationTables {
+        let Self {
             segment_entries,
             postings_by_segment,
+            segment_ids_by_normalized,
             extension_postings_by_suffix,
             trigram_postings_by_trigram,
+            bracketed_token_postings,
             trie_bytes,
+            bracketed_token_trie_bytes,
             path_nodes,
             terminals,
         } = self;
@@ -178,6 +244,15 @@ impl SearchIndexSerializationTables {
                 segment_entries.len()
             )
         })?;
+        let normalized_segment_count: u32 = segment_ids_by_normalized
+            .len()
+            .try_into()
+            .wrap_err_with(|| {
+                format!(
+                    "Too many unique normalized path segments to encode ({})",
+                    segment_ids_by_normalized.len()
+                )
+            })?;
         let extension_count: u32 = extension_postings_by_suffix
             .len()
             .try_into()
@@ -197,6 +272,16 @@ impl SearchIndexSerializationTables {
                         trigram_postings_by_trigram.len()
                     )
                 })?;
+        let bracketed_token_count: u32 =
+            bracketed_token_postings
+                .len()
+                .try_into()
+                .wrap_err_with(|| {
+                    format!(
+                        "Too many unique bracketed tokens to encode ({})",
+                        bracketed_token_postings.len()
+                    )
+                })?;
         let path_node_count: u32 = path_nodes
             .len()
             .try_into()
@@ -207,24 +292,45 @@ impl SearchIndexSerializationTables {
                 trie_bytes.len()
             )
         })?;
+        let bracketed_token_trie_len: u32 = bracketed_token_trie_bytes
+            .len()
+            .try_into()
+            .wrap_err_with(|| {
+                format!(
+                    "Bracketed-token trie too large to encode ({} bytes)",
+                    bracketed_token_trie_bytes.len()
+                )
+            })?;
         let posting_row_id_count: u32 = postings_by_segment
             .iter()
-            .map(std::vec::Vec::len)
+            .map(Vec::len)
             .sum::<usize>()
             .try_into()
             .wrap_err("Too many segment posting row ids to encode")?;
+        let normalized_segment_id_count: u32 = segment_ids_by_normalized
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
+            .try_into()
+            .wrap_err("Too many normalized segment ids to encode")?;
         let extension_posting_row_id_count: u32 = extension_postings_by_suffix
             .values()
-            .map(std::vec::Vec::len)
+            .map(Vec::len)
             .sum::<usize>()
             .try_into()
             .wrap_err("Too many extension posting row ids to encode")?;
         let trigram_posting_segment_id_count: u32 = trigram_postings_by_trigram
             .values()
-            .map(std::vec::Vec::len)
+            .map(Vec::len)
             .sum::<usize>()
             .try_into()
             .wrap_err("Too many trigram posting segment ids to encode")?;
+        let bracketed_token_posting_row_id_count: u32 = bracketed_token_postings
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
+            .try_into()
+            .wrap_err("Too many bracketed-token posting row ids to encode")?;
 
         header.state_len = u64::try_from(state_bytes.len())?;
         let capacity = row_count
@@ -236,14 +342,20 @@ impl SearchIndexSerializationTables {
         header.extend_vec(&mut bytes)?;
         bytes.extend_from_slice(state_bytes);
         bytes.extend_from_slice(&segment_count.to_le_bytes());
+        bytes.extend_from_slice(&normalized_segment_count.to_le_bytes());
         bytes.extend_from_slice(&extension_count.to_le_bytes());
         bytes.extend_from_slice(&trigram_count.to_le_bytes());
+        bytes.extend_from_slice(&bracketed_token_count.to_le_bytes());
         bytes.extend_from_slice(&path_node_count.to_le_bytes());
         bytes.extend_from_slice(&trie_len.to_le_bytes());
+        bytes.extend_from_slice(&bracketed_token_trie_len.to_le_bytes());
         bytes.extend_from_slice(&posting_row_id_count.to_le_bytes());
+        bytes.extend_from_slice(&normalized_segment_id_count.to_le_bytes());
         bytes.extend_from_slice(&extension_posting_row_id_count.to_le_bytes());
         bytes.extend_from_slice(&trigram_posting_segment_id_count.to_le_bytes());
+        bytes.extend_from_slice(&bracketed_token_posting_row_id_count.to_le_bytes());
         bytes.extend_from_slice(&trie_bytes);
+        bytes.extend_from_slice(&bracketed_token_trie_bytes);
 
         info_span!("serialize_search_index_segments", count = segment_count)
             .in_scope(|| Self::serialize_segment_entries(&mut bytes, &segment_entries))?;
@@ -260,17 +372,35 @@ impl SearchIndexSerializationTables {
             Self::serialize_terminals(&mut bytes, &terminals);
         });
         info_span!("serialize_search_index_postings", posting_row_id_count).in_scope(|| {
-            Self::serialize_postings(&mut bytes, &postings_by_segment, posting_row_id_count)
+            Self::serialize_u32_posting_slices(
+                &mut bytes,
+                postings_by_segment.iter().map(Vec::as_slice),
+                posting_row_id_count,
+                "segment",
+            )
+        })?;
+        info_span!(
+            "serialize_search_index_normalized_segments",
+            normalized_segment_id_count
+        )
+        .in_scope(|| {
+            Self::serialize_u32_posting_slices(
+                &mut bytes,
+                segment_ids_by_normalized.iter().map(Vec::as_slice),
+                normalized_segment_id_count,
+                "normalized segment",
+            )
         })?;
         info_span!(
             "serialize_search_index_extension_postings",
             extension_posting_row_id_count
         )
         .in_scope(|| {
-            Self::serialize_extension_postings(
+            Self::serialize_u32_posting_slices(
                 &mut bytes,
-                &extension_postings_by_suffix,
+                extension_postings_by_suffix.values().map(Vec::as_slice),
                 extension_posting_row_id_count,
+                "extension suffix",
             )
         })?;
         info_span!(
@@ -278,15 +408,29 @@ impl SearchIndexSerializationTables {
             trigram_posting_segment_id_count
         )
         .in_scope(|| {
-            Self::serialize_trigram_postings(
+            Self::serialize_u32_posting_slices(
                 &mut bytes,
-                &trigram_postings_by_trigram,
+                trigram_postings_by_trigram.values().map(Vec::as_slice),
                 trigram_posting_segment_id_count,
+                "trigram",
+            )
+        })?;
+        info_span!(
+            "serialize_search_index_bracketed_token_postings",
+            bracketed_token_posting_row_id_count
+        )
+        .in_scope(|| {
+            Self::serialize_u32_posting_slices(
+                &mut bytes,
+                bracketed_token_postings.iter().map(Vec::as_slice),
+                bracketed_token_posting_row_id_count,
+                "bracketed token",
             )
         })?;
 
         Ok(bytes)
     }
+
     fn serialize_segment_entries(
         bytes: &mut Vec<u8>,
         segment_entries: &[(String, String)],
@@ -359,101 +503,39 @@ impl SearchIndexSerializationTables {
         }
     }
 
-    fn serialize_postings(
+    fn serialize_u32_posting_slices<'a>(
         bytes: &mut Vec<u8>,
-        postings_by_segment: &[Vec<u32>],
-        posting_row_id_count: u32,
+        posting_lists: impl Iterator<Item = &'a [u32]>,
+        total_ids: u32,
+        entry_kind: &str,
     ) -> eyre::Result<()> {
-        let mut posting_row_ids = Vec::with_capacity(posting_row_id_count as usize);
-        for postings in postings_by_segment {
-            let posting_start: u32 = posting_row_ids.len().try_into().wrap_err_with(|| {
+        let mut posting_ids = Vec::with_capacity(total_ids as usize);
+        for postings in posting_lists {
+            let posting_start: u32 = posting_ids.len().try_into().wrap_err_with(|| {
                 format!(
-                    "Too many segment posting row ids to encode ({})",
-                    posting_row_ids.len()
+                    "Too many {entry_kind} posting ids to encode ({})",
+                    posting_ids.len()
                 )
             })?;
             let posting_len: u32 = postings.len().try_into().wrap_err_with(|| {
                 format!(
-                    "Too many postings for one segment to encode ({})",
+                    "Too many postings for one {entry_kind} to encode ({})",
                     postings.len()
                 )
             })?;
 
             bytes.extend_from_slice(&posting_start.to_le_bytes());
             bytes.extend_from_slice(&posting_len.to_le_bytes());
-            posting_row_ids.extend(postings.iter().copied());
+            posting_ids.extend_from_slice(postings);
         }
 
-        for row_id in posting_row_ids {
-            bytes.extend_from_slice(&row_id.to_le_bytes());
-        }
-
-        Ok(())
-    }
-
-    fn serialize_extension_postings(
-        bytes: &mut Vec<u8>,
-        extension_postings_by_suffix: &BTreeMap<String, Vec<u32>>,
-        extension_posting_row_id_count: u32,
-    ) -> eyre::Result<()> {
-        let mut posting_row_ids = Vec::with_capacity(extension_posting_row_id_count as usize);
-        for postings in extension_postings_by_suffix.values() {
-            let posting_start: u32 = posting_row_ids.len().try_into().wrap_err_with(|| {
-                format!(
-                    "Too many extension posting row ids to encode ({})",
-                    posting_row_ids.len()
-                )
-            })?;
-            let posting_len: u32 = postings.len().try_into().wrap_err_with(|| {
-                format!(
-                    "Too many postings for one extension suffix to encode ({})",
-                    postings.len()
-                )
-            })?;
-
-            bytes.extend_from_slice(&posting_start.to_le_bytes());
-            bytes.extend_from_slice(&posting_len.to_le_bytes());
-            posting_row_ids.extend(postings.iter().copied());
-        }
-
-        for row_id in posting_row_ids {
-            bytes.extend_from_slice(&row_id.to_le_bytes());
+        for id in posting_ids {
+            bytes.extend_from_slice(&id.to_le_bytes());
         }
 
         Ok(())
     }
 
-    fn serialize_trigram_postings(
-        bytes: &mut Vec<u8>,
-        trigram_postings_by_trigram: &BTreeMap<[u8; SEARCH_INDEX_TRIGRAM_LEN], Vec<u32>>,
-        trigram_posting_segment_id_count: u32,
-    ) -> eyre::Result<()> {
-        let mut posting_segment_ids = Vec::with_capacity(trigram_posting_segment_id_count as usize);
-        for postings in trigram_postings_by_trigram.values() {
-            let posting_start: u32 = posting_segment_ids.len().try_into().wrap_err_with(|| {
-                format!(
-                    "Too many trigram posting segment ids to encode ({})",
-                    posting_segment_ids.len()
-                )
-            })?;
-            let posting_len: u32 = postings.len().try_into().wrap_err_with(|| {
-                format!(
-                    "Too many postings for one trigram to encode ({})",
-                    postings.len()
-                )
-            })?;
-
-            bytes.extend_from_slice(&posting_start.to_le_bytes());
-            bytes.extend_from_slice(&posting_len.to_le_bytes());
-            posting_segment_ids.extend(postings.iter().copied());
-        }
-
-        for segment_id in posting_segment_ids {
-            bytes.extend_from_slice(&segment_id.to_le_bytes());
-        }
-
-        Ok(())
-    }
     fn normalized_trigrams(normalized: &str) -> Vec<[u8; SEARCH_INDEX_TRIGRAM_LEN]> {
         let mut trigrams = normalized
             .as_bytes()

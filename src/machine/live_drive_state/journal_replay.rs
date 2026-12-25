@@ -130,6 +130,7 @@ impl LiveDriveState {
         if batch.next_usn != self.cursor.next_usn || !events.is_empty() {
             self.cursor.next_usn = batch.next_usn;
             self.overlay_index_bytes_cache = None;
+            self.overlay_layout_cache = None;
             self.published_dirty = true;
         }
         debug!(drive = %self.drive_letter, applied_events = events.len(), applied_usn = self.cursor.next_usn,

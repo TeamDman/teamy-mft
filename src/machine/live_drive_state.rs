@@ -27,6 +27,8 @@ use crate::search_index::PublishedIndexRevision;
 use crate::search_index::SearchIndexHeader;
 use crate::search_index::SearchIndexPathRow;
 use crate::search_index::format::SEARCH_INDEX_VERSION;
+use crate::search_index::search_index_bytes::CachedSearchIndexLayout;
+use crate::search_index::search_index_bytes::ParsedSearchIndex;
 use crate::search_index::search_index_bytes::SearchIndexBytes;
 use crate::search_index::search_index_bytes::SearchIndexBytesMut;
 use crate::windows_utils::storage::DriveLetterPattern;
@@ -57,6 +59,7 @@ pub struct LiveDriveState {
     sync_dir: PathBuf,
     pub paths: DriveArtifactInfo,
     base_index: MappedSearchIndex,
+    base_layout: CachedSearchIndexLayout,
     generation: Uuid,
     published_revision: PublishedIndexRevision,
     snapshot_usn: u64,
@@ -66,6 +69,7 @@ pub struct LiveDriveState {
     delta_records: FxHashMap<u64, IndexedFileRecord>,
     overlay_rows: BTreeMap<Pathlike, bool>,
     overlay_index_bytes_cache: Option<Vec<u8>>,
+    overlay_layout_cache: Option<CachedSearchIndexLayout>,
     published_dirty: bool,
 }
 
@@ -188,6 +192,7 @@ impl LiveDriveState {
             cursor = saved;
             delta_records = delta.records;
         }
+        let base_layout = SearchIndexBytes::new(base_index.bytes()).parse_trusted_layout()?;
         info!(drive = %paths.drive_letter, records = graph.records().len(), applied_usn = cursor.next_usn,
             "Resumed persisted drive index and journal cursor");
         Ok(Self {
@@ -195,6 +200,7 @@ impl LiveDriveState {
             sync_dir: sync_dir.to_path_buf(),
             paths,
             base_index,
+            base_layout,
             generation: snapshot.generation,
             published_revision,
             snapshot_usn,
@@ -204,6 +210,7 @@ impl LiveDriveState {
             delta_records,
             overlay_rows,
             overlay_index_bytes_cache: None,
+            overlay_layout_cache: None,
             published_dirty: false,
         })
     }
@@ -319,7 +326,7 @@ impl LiveDriveState {
     }
 
     fn ensure_overlay_cache(&mut self, cancel: &CancellationScope) -> eyre::Result<()> {
-        if self.overlay_index_bytes_cache.is_some() {
+        if self.overlay_index_bytes_cache.is_some() && self.overlay_layout_cache.is_some() {
             return Ok(());
         }
         cancel.bail_if_cancelled()?;
@@ -346,7 +353,9 @@ impl LiveDriveState {
         }))
         .into_inner_with_cancel(cancel)?;
         cancel.bail_if_cancelled()?;
+        let layout = SearchIndexBytes::new(&bytes).parse_trusted_layout()?;
         self.overlay_index_bytes_cache = Some(bytes);
+        self.overlay_layout_cache = Some(layout);
         Ok(())
     }
 
@@ -358,13 +367,18 @@ impl LiveDriveState {
     ) -> Result<Vec<QueryResultRow>, MachineError> {
         let result = (|| -> eyre::Result<Vec<QueryResultRow>> {
             self.ensure_overlay_cache(cancel)?;
-            let base = SearchIndexBytes::new(self.base_index.bytes()).parse_trusted_for_query()?;
-            let overlay = SearchIndexBytes::new(
+            let base = ParsedSearchIndex::from_cached_layout(
+                self.base_index.bytes(),
+                self.base_layout.clone(),
+            )?;
+            let overlay = ParsedSearchIndex::from_cached_layout(
                 self.overlay_index_bytes_cache
                     .as_deref()
                     .wrap_err("Missing overlay cache")?,
-            )
-            .parse_trusted_for_query()?;
+                self.overlay_layout_cache
+                    .clone()
+                    .wrap_err("Missing overlay layout cache")?,
+            )?;
             let limit = request.limit.get();
             let mut rows = Vec::with_capacity(limit.unwrap_or_default());
             let (_loaded_rows, _flow) = visit_merged_parsed_search_index_rows(

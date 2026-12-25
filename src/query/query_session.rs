@@ -9,6 +9,8 @@ use crate::query::QueryRuntime;
 use crate::query::resolve_query_scopes;
 use crate::query::search_index_query::visit_merged_parsed_search_index_rows;
 use crate::search_index::MappedSearchIndex;
+use crate::search_index::search_index_bytes::CachedSearchIndexLayout;
+use crate::search_index::search_index_bytes::ParsedSearchIndex;
 use crate::search_index::search_index_bytes::SearchIndexBytes;
 use eyre::Context;
 use eyre::ContextCompat;
@@ -41,7 +43,8 @@ pub struct QuerySession {
 struct CachedPublishedDriveQuery {
     drive: DriveLetter,
     base_index: MappedSearchIndex,
-    overlay_index: Option<MappedSearchIndex>,
+    base_layout: CachedSearchIndexLayout,
+    overlay_index: Option<(MappedSearchIndex, CachedSearchIndexLayout)>,
 }
 
 impl QuerySession {
@@ -231,11 +234,27 @@ impl CachedPublishedDriveQuery {
             )
         })?;
 
-        let overlay_index = base_index.matching_overlay(&paths)?;
+        let base_layout = SearchIndexBytes::new(base_index.bytes())
+            .parse_trusted_layout()
+            .wrap_err_with(|| {
+                format!("Failed preparing cached base search index for drive {drive}")
+            })?;
+        let overlay_index = base_index
+            .matching_overlay(&paths)?
+            .map(|mapped| {
+                let layout = SearchIndexBytes::new(mapped.bytes())
+                    .parse_trusted_layout()
+                    .wrap_err_with(|| {
+                        format!("Failed preparing cached overlay search index for drive {drive}")
+                    })?;
+                eyre::Ok((mapped, layout))
+            })
+            .transpose()?;
 
         Ok(Self {
             drive,
             base_index,
+            base_layout,
             overlay_index,
         })
     }
@@ -252,18 +271,22 @@ impl CachedPublishedDriveQuery {
             return Ok(ControlFlow::Break(()));
         }
 
-        let base_parsed = SearchIndexBytes::new(self.base_index.bytes())
-            .parse_trusted_for_query()
-            .wrap_err_with(|| {
-                format!(
-                    "failed preparing cached base index for drive {}",
-                    self.drive
-                )
-            })?;
+        let base_parsed = ParsedSearchIndex::from_cached_layout(
+            self.base_index.bytes(),
+            self.base_layout.clone(),
+        )
+        .wrap_err_with(|| {
+            format!(
+                "failed preparing cached base index for drive {}",
+                self.drive
+            )
+        })?;
         let overlay_parsed = self
             .overlay_index
             .as_ref()
-            .map(|mapped| SearchIndexBytes::new(mapped.bytes()).parse_trusted_for_query())
+            .map(|(mapped, layout)| {
+                ParsedSearchIndex::from_cached_layout(mapped.bytes(), layout.clone())
+            })
             .transpose()
             .wrap_err_with(|| {
                 format!(

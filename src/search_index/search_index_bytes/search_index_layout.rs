@@ -6,7 +6,6 @@ use super::SEARCH_INDEX_TERMINAL_LEN;
 use super::SearchIndexBodyPrefix;
 use super::SearchIndexBytes;
 use super::SearchIndexLayoutCounts;
-use super::SearchIndexPathSegmentView;
 use eyre::ContextCompat;
 use eyre::bail;
 use tracing::info_span;
@@ -18,10 +17,14 @@ pub(super) struct SearchIndexLayout {
     pub(super) terminal: usize,
     pub(super) posting_range: usize,
     pub(super) posting_row_id: usize,
+    pub(super) normalized_segment_range: usize,
+    pub(super) normalized_segment_id: usize,
     pub(super) extension_posting_range: usize,
     pub(super) extension_posting_row_id: usize,
     pub(super) trigram_posting_range: usize,
     pub(super) trigram_posting_segment_id: usize,
+    pub(super) bracketed_token_posting_range: usize,
+    pub(super) bracketed_token_posting_row_id: usize,
     pub(super) end: usize,
 }
 
@@ -46,6 +49,14 @@ impl SearchIndexLayout {
             .posting_row_ids
             .checked_mul(SEARCH_INDEX_POSTING_ROW_LEN)
             .wrap_err("Search index posting row-id table length overflow")?;
+        let normalized_segment_range_bytes_len = counts
+            .normalized_segments
+            .checked_mul(SEARCH_INDEX_POSTING_RANGE_LEN)
+            .wrap_err("Search index normalized-segment range table length overflow")?;
+        let normalized_segment_id_bytes_len = counts
+            .normalized_segment_ids
+            .checked_mul(SEARCH_INDEX_POSTING_ROW_LEN)
+            .wrap_err("Search index normalized-segment id table length overflow")?;
         let extension_posting_range_bytes_len = counts
             .extensions
             .checked_mul(SEARCH_INDEX_POSTING_RANGE_LEN)
@@ -62,45 +73,83 @@ impl SearchIndexLayout {
             .trigram_posting_segment_ids
             .checked_mul(SEARCH_INDEX_POSTING_ROW_LEN)
             .wrap_err("Search index trigram posting segment-id table length overflow")?;
+        let bracketed_token_posting_range_bytes_len = counts
+            .bracketed_tokens
+            .checked_mul(SEARCH_INDEX_POSTING_RANGE_LEN)
+            .wrap_err("Search index bracketed-token posting-range table length overflow")?;
+        let bracketed_token_posting_row_id_bytes_len = counts
+            .bracketed_token_posting_row_ids
+            .checked_mul(SEARCH_INDEX_POSTING_ROW_LEN)
+            .wrap_err("Search index bracketed-token posting row-id table length overflow")?;
 
-        let path_node_offset = cursor;
-        let terminal_offset = path_node_offset + path_node_bytes_len;
-        let posting_range_offset = terminal_offset + terminal_bytes_len;
-        let posting_row_id_offset = posting_range_offset + posting_range_bytes_len;
-        let extension_posting_range_offset = posting_row_id_offset + posting_row_id_bytes_len;
-        let extension_posting_row_id_offset =
-            extension_posting_range_offset + extension_posting_range_bytes_len;
-        let trigram_posting_range_offset =
-            extension_posting_row_id_offset + extension_posting_row_id_bytes_len;
-        let trigram_posting_segment_id_offset =
-            trigram_posting_range_offset + trigram_posting_range_bytes_len;
-        let end_offset = trigram_posting_segment_id_offset + trigram_posting_segment_id_bytes_len;
+        let path_node = cursor;
+        let terminal = path_node
+            .checked_add(path_node_bytes_len)
+            .wrap_err("Search index terminal offset overflow")?;
+        let posting_range = terminal
+            .checked_add(terminal_bytes_len)
+            .wrap_err("Search index posting-range offset overflow")?;
+        let posting_row_id = posting_range
+            .checked_add(posting_range_bytes_len)
+            .wrap_err("Search index posting row-id offset overflow")?;
+        let normalized_segment_range = posting_row_id
+            .checked_add(posting_row_id_bytes_len)
+            .wrap_err("Search index normalized-segment range offset overflow")?;
+        let normalized_segment_id = normalized_segment_range
+            .checked_add(normalized_segment_range_bytes_len)
+            .wrap_err("Search index normalized-segment id offset overflow")?;
+        let extension_posting_range = normalized_segment_id
+            .checked_add(normalized_segment_id_bytes_len)
+            .wrap_err("Search index extension posting-range offset overflow")?;
+        let extension_posting_row_id = extension_posting_range
+            .checked_add(extension_posting_range_bytes_len)
+            .wrap_err("Search index extension posting row-id offset overflow")?;
+        let trigram_posting_range = extension_posting_row_id
+            .checked_add(extension_posting_row_id_bytes_len)
+            .wrap_err("Search index trigram posting-range offset overflow")?;
+        let trigram_posting_segment_id = trigram_posting_range
+            .checked_add(trigram_posting_range_bytes_len)
+            .wrap_err("Search index trigram posting segment-id offset overflow")?;
+        let bracketed_token_posting_range = trigram_posting_segment_id
+            .checked_add(trigram_posting_segment_id_bytes_len)
+            .wrap_err("Search index bracketed-token posting-range offset overflow")?;
+        let bracketed_token_posting_row_id = bracketed_token_posting_range
+            .checked_add(bracketed_token_posting_range_bytes_len)
+            .wrap_err("Search index bracketed-token posting row-id offset overflow")?;
+        let end = bracketed_token_posting_row_id
+            .checked_add(bracketed_token_posting_row_id_bytes_len)
+            .wrap_err("Search index end offset overflow")?;
 
-        Ok(SearchIndexLayout {
-            path_node: path_node_offset,
-            terminal: terminal_offset,
-            posting_range: posting_range_offset,
-            posting_row_id: posting_row_id_offset,
-            extension_posting_range: extension_posting_range_offset,
-            extension_posting_row_id: extension_posting_row_id_offset,
-            trigram_posting_range: trigram_posting_range_offset,
-            trigram_posting_segment_id: trigram_posting_segment_id_offset,
-            end: end_offset,
+        Ok(Self {
+            path_node,
+            terminal,
+            posting_range,
+            posting_row_id,
+            normalized_segment_range,
+            normalized_segment_id,
+            extension_posting_range,
+            extension_posting_row_id,
+            trigram_posting_range,
+            trigram_posting_segment_id,
+            bracketed_token_posting_range,
+            bracketed_token_posting_row_id,
+            end,
         })
     }
+
     pub(super) fn validate(
         &self,
         bytes: &[u8],
-        body_prefix: &SearchIndexBodyPrefix<'_>,
+        body_prefix: &SearchIndexBodyPrefix,
         terminal_count: usize,
-        segments: &[SearchIndexPathSegmentView<'_>],
+        segment_count: usize,
     ) -> eyre::Result<()> {
         info_span!("validate_search_index_path_nodes").in_scope(|| {
             Self::validate_path_nodes(
                 bytes,
                 self.path_node,
                 body_prefix.path_node_count,
-                segments,
+                segment_count,
             )?;
             Ok::<(), eyre::Report>(())
         })?;
@@ -125,6 +174,18 @@ impl SearchIndexLayout {
             )?;
             Ok::<(), eyre::Report>(())
         })?;
+        info_span!("validate_search_index_normalized_segments").in_scope(|| {
+            Self::validate_posting_table(
+                bytes,
+                self.normalized_segment_range,
+                self.normalized_segment_id,
+                body_prefix.normalized_segment_count,
+                body_prefix.normalized_segment_id_count,
+                segment_count,
+                "normalized segment",
+            )?;
+            Ok::<(), eyre::Report>(())
+        })?;
         info_span!("validate_search_index_extension_postings").in_scope(|| {
             Self::validate_posting_table(
                 bytes,
@@ -144,26 +205,39 @@ impl SearchIndexLayout {
                 self.trigram_posting_segment_id,
                 body_prefix.trigram_count,
                 body_prefix.trigram_posting_segment_id_count,
-                body_prefix.segment_count,
+                segment_count,
                 "trigram",
+            )?;
+            Ok::<(), eyre::Report>(())
+        })?;
+        info_span!("validate_search_index_bracketed_token_postings").in_scope(|| {
+            Self::validate_posting_table(
+                bytes,
+                self.bracketed_token_posting_range,
+                self.bracketed_token_posting_row_id,
+                body_prefix.bracketed_token_count,
+                body_prefix.bracketed_token_posting_row_id_count,
+                terminal_count,
+                "bracketed token",
             )?;
             Ok::<(), eyre::Report>(())
         })?;
 
         Ok(())
     }
+
     fn validate_path_nodes(
         bytes: &[u8],
         path_node_offset: usize,
         path_node_count: usize,
-        segments: &[SearchIndexPathSegmentView<'_>],
+        segment_count: usize,
     ) -> eyre::Result<()> {
         for node_index in 0..path_node_count {
             let node_offset = path_node_offset + node_index * SEARCH_INDEX_NODE_LEN;
             let segment_id = SearchIndexBytes::read_u32_at(bytes, node_offset) as usize;
             let parent_node_index = SearchIndexBytes::read_u32_at(bytes, node_offset + 4);
 
-            if segment_id >= segments.len() {
+            if segment_id >= segment_count {
                 bail!(
                     "Corrupt search index: path node {} references missing segment {}",
                     node_index,
@@ -230,6 +304,7 @@ impl SearchIndexLayout {
                 );
             }
 
+            let mut previous: Option<usize> = None;
             for posting_index in posting_start..posting_end {
                 let row_id_offset =
                     posting_row_id_offset + posting_index * SEARCH_INDEX_POSTING_ROW_LEN;
@@ -242,6 +317,18 @@ impl SearchIndexLayout {
                         row_id
                     );
                 }
+                if let Some(prev) = previous
+                    && row_id <= prev
+                {
+                    bail!(
+                        "Corrupt search index: {} {} postings are not strictly ascending ({} followed by {})",
+                        entry_kind,
+                        entry_index,
+                        prev,
+                        row_id
+                    );
+                }
+                previous = Some(row_id);
             }
         }
 

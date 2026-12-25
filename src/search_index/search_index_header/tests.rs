@@ -14,7 +14,7 @@ fn typed_header_preserves_the_binary_layout_and_full_length_range() -> eyre::Res
 
         assert_eq!(bytes.len(), 37);
         assert_eq!(&bytes[..8], b"TMFTIDX\0");
-        assert_eq!(&bytes[8..13], &[8, 0, 0, 0, b'Z']);
+        assert_eq!(&bytes[8..13], &[9, 0, 0, 0, b'Z']);
         assert_eq!(&bytes[13..21], &u64::try_from(source_bytes)?.to_le_bytes());
         assert_eq!(&bytes[21..29], &45_u64.to_le_bytes());
         assert_eq!(&bytes[29..37], &0_u64.to_le_bytes());
