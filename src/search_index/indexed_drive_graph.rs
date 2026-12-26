@@ -1,4 +1,9 @@
 use crate::domain::DriveLetter;
+use crate::machine::usn::USN_REASON_BASIC_INFO_CHANGE;
+use crate::machine::usn::USN_REASON_CLOSE;
+use crate::machine::usn::USN_REASON_DATA_EXTEND;
+use crate::machine::usn::USN_REASON_DATA_OVERWRITE;
+use crate::machine::usn::USN_REASON_DATA_TRUNCATION;
 use crate::machine::usn::USN_REASON_FILE_CREATE;
 use crate::machine::usn::USN_REASON_FILE_DELETE;
 use crate::machine::usn::USN_REASON_HARD_LINK_CHANGE;
@@ -194,6 +199,44 @@ impl IndexedDriveGraph {
         (!records.is_empty()).then(|| records.values().any(|&is_live| is_live))
     }
 
+    /// Resolve the winning search-index row (liveness, FRN, mtime, logical size) for one path.
+    ///
+    /// Live owners take precedence over deleted history; ties among equally live owners pick the
+    /// highest file reference number deterministically.
+    #[must_use]
+    pub fn path_row(&self, path: &Pathlike) -> SearchIndexPathRow {
+        let winner = self.records_at_path(path).into_iter().max_by(
+            |&(left_frn, left_live), &(right_frn, right_live)| {
+                left_live
+                    .cmp(&right_live)
+                    .then_with(|| left_frn.cmp(&right_frn))
+            },
+        );
+        match winner {
+            Some((frn, is_live)) => {
+                let node = &self.nodes[&frn];
+                SearchIndexPathRow {
+                    path: path.clone(),
+                    has_deleted_entries: !is_live,
+                    frn: Some(frn),
+                    modified_unix_ms: node.modified_unix_ms,
+                    size_bytes: if node.is_directory {
+                        None
+                    } else {
+                        node.size_bytes
+                    },
+                }
+            }
+            None => SearchIndexPathRow {
+                path: path.clone(),
+                has_deleted_entries: true,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
+            },
+        }
+    }
+
     /// Find all live and historical file identities at one path without a full projection.
     /// Each result value says whether that identity has a live chain to the path.
     #[must_use]
@@ -256,9 +299,26 @@ impl IndexedDriveGraph {
             .cloned()
             .unwrap_or_else(|| IndexedFileRecord {
                 is_directory: event.is_directory(),
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: Vec::new(),
             });
         node.is_directory = event.is_directory();
+        if node.is_directory {
+            node.size_bytes = None;
+        }
+        if let Some(timestamp_unix_ms) = event.timestamp_unix_ms
+            && event.reason
+                & (USN_REASON_FILE_CREATE
+                    | USN_REASON_DATA_OVERWRITE
+                    | USN_REASON_DATA_EXTEND
+                    | USN_REASON_DATA_TRUNCATION
+                    | USN_REASON_BASIC_INFO_CHANGE
+                    | USN_REASON_CLOSE)
+                != 0
+        {
+            node.modified_unix_ms = Some(timestamp_unix_ms);
+        }
         if event.reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME) != 0 {
             if let Some(link) = node
                 .links
@@ -355,6 +415,34 @@ impl IndexedDriveGraph {
         Ok(())
     }
 
+    /// Update metadata on an already-tracked record without altering its topology links.
+    /// Returns `true` when the record exists and at least one metadata field changed.
+    pub fn update_record_metadata(
+        &mut self,
+        frn: u64,
+        modified_unix_ms: Option<i64>,
+        size_bytes: Option<Option<u64>>,
+    ) -> bool {
+        let Some(node) = self.nodes.get_mut(&frn) else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(modified_unix_ms) = modified_unix_ms
+            && node.modified_unix_ms != Some(modified_unix_ms)
+        {
+            node.modified_unix_ms = Some(modified_unix_ms);
+            changed = true;
+        }
+        if let Some(new_size) = size_bytes {
+            let effective_size = if node.is_directory { None } else { new_size };
+            if node.size_bytes != effective_size {
+                node.size_bytes = effective_size;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Restore the exact records saved before a failed incremental batch.
     ///
     /// Unlike reconciliation, rollback removes newly introduced names and records.
@@ -401,6 +489,9 @@ impl IndexedDriveGraph {
                 .map(|projected| SearchIndexPathRow {
                     path: projected.path,
                     has_deleted_entries: !projected.is_live,
+                    frn: Some(projected.frn),
+                    modified_unix_ms: projected.modified_unix_ms,
+                    size_bytes: projected.size_bytes,
                 })
                 .collect()
         })
@@ -415,21 +506,24 @@ impl IndexedDriveGraph {
     ) -> eyre::Result<Vec<ProjectedIndexPath>> {
         let mut memo = FxHashMap::<u64, Vec<ProjectedIndexPath>>::default();
         let mut visiting = FxHashSet::<u64>::default();
-        let mut path_states = BTreeMap::<Pathlike, bool>::new();
+        let mut path_states = BTreeMap::<Pathlike, ProjectedIndexPath>::new();
         for frn in self.nodes.keys().copied() {
             cancel.bail_if_cancelled()?;
             for projected in self.projected_paths_for(frn, &mut memo, &mut visiting) {
                 cancel.bail_if_cancelled()?;
                 path_states
-                    .entry(projected.path)
-                    .and_modify(|is_live| *is_live |= projected.is_live)
-                    .or_insert(projected.is_live);
+                    .entry(projected.path.clone())
+                    .and_modify(|existing| {
+                        let incoming_wins =
+                            (projected.is_live, projected.frn) > (existing.is_live, existing.frn);
+                        if incoming_wins {
+                            *existing = projected.clone();
+                        }
+                    })
+                    .or_insert(projected);
             }
         }
-        Ok(path_states
-            .into_iter()
-            .map(|(path, is_live)| ProjectedIndexPath { path, is_live })
-            .collect())
+        Ok(path_states.into_values().collect())
     }
 
     /// Resolve a record through its parent links, reusing paths within one graph version.
@@ -450,14 +544,23 @@ impl IndexedDriveGraph {
             return Vec::new();
         }
         let projected = if frn == self.root_frn {
+            let root_node = self.nodes.get(&frn);
             vec![ProjectedIndexPath {
                 path: format!("{}:\\", self.drive_letter).into(),
                 is_live: true,
+                frn,
+                modified_unix_ms: root_node.and_then(|node| node.modified_unix_ms),
+                size_bytes: None,
             }]
         } else {
             let Some(node) = self.nodes.get(&frn) else {
                 visiting.remove(&frn);
                 return Vec::new();
+            };
+            let size_bytes = if node.is_directory {
+                None
+            } else {
+                node.size_bytes
             };
             let mut by_path = BTreeMap::<Pathlike, bool>::new();
             for link in &node.links {
@@ -476,7 +579,13 @@ impl IndexedDriveGraph {
             }
             by_path
                 .into_iter()
-                .map(|(path, is_live)| ProjectedIndexPath { path, is_live })
+                .map(|(path, is_live)| ProjectedIndexPath {
+                    path,
+                    is_live,
+                    frn,
+                    modified_unix_ms: node.modified_unix_ms,
+                    size_bytes,
+                })
                 .collect()
         };
         visiting.remove(&frn);

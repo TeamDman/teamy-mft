@@ -9,6 +9,9 @@ fn published_session_reuses_cached_drive_entries() -> eyre::Result<()> {
         &[SearchIndexPathRow {
             path: String::from(r"C:\Repos\app\Cargo.toml").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         }],
     )?;
 
@@ -45,6 +48,9 @@ fn published_session_returns_no_rows_when_cancelled_before_query() -> eyre::Resu
             &[SearchIndexPathRow {
                 path: String::from(r"C:\Repos\app\Cargo.toml").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             }],
         )?;
 
@@ -82,10 +88,16 @@ fn published_session_count_rows_matches_visited_rows() -> eyre::Result<()> {
                 SearchIndexPathRow {
                     path: String::from(r"C:\Repos\app\Cargo.toml").into(),
                     has_deleted_entries: false,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 },
                 SearchIndexPathRow {
                     path: String::from(r"C:\Repos\app\package.json").into(),
                     has_deleted_entries: false,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 },
             ],
         )?;
@@ -136,10 +148,16 @@ fn published_session_visit_rows_respects_query_limit() -> eyre::Result<()> {
                 SearchIndexPathRow {
                     path: String::from(r"C:\Repos\app\Cargo.toml").into(),
                     has_deleted_entries: false,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 },
                 SearchIndexPathRow {
                     path: String::from(r"C:\Repos\app\package.json").into(),
                     has_deleted_entries: false,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 },
             ],
         )?;
@@ -173,6 +191,9 @@ fn published_session_visit_rows_emits_matching_rows() -> eyre::Result<()> {
         &[SearchIndexPathRow {
             path: String::from(r"C:\Repos\app\Cargo.toml").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         }],
     )?;
 

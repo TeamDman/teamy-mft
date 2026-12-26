@@ -1,6 +1,10 @@
 use super::*;
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests all combinations of retained snapshot artifacts and sidecars in one loop"
+)]
 async fn skipped_snapshots_preserve_sidecars_and_cached_mft() -> eyre::Result<()> {
     CancellationToken::new()
         .with_async_scope(|scope| async move {
@@ -19,6 +23,9 @@ async fn skipped_snapshots_preserve_sidecars_and_cached_mft() -> eyre::Result<()
                     &[SearchIndexPathRow {
                         path: String::from(r"C:\added.txt").into(),
                         has_deleted_entries: false,
+                        frn: None,
+                        modified_unix_ms: None,
+                        size_bytes: None,
                     }],
                 )?
                 .write_to_path(&paths.overlay_index_path)?;
@@ -149,6 +156,8 @@ fn snapshot_publication_only_advances_fresh_drives() -> eyre::Result<()> {
                 5,
                 IndexedFileRecord {
                     is_directory: true,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: Vec::new(),
                 },
             )]

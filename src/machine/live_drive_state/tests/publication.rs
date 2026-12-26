@@ -165,6 +165,9 @@ fn overlay_from_different_base_generation_is_ignored_on_resume() -> eyre::Result
             &[SearchIndexPathRow {
                 path: r"C:\alpha.txt".into(),
                 has_deleted_entries: true,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             }],
         )?
         .with_state(IndexState::Overlay(IndexedDriveDelta {

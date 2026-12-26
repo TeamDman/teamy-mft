@@ -19,6 +19,8 @@ fn overlay() -> IndexState {
             42,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn: 5,
                     name: String::from("file"),
@@ -37,6 +39,8 @@ fn base_state_roundtrips_full_identities_links_and_journal() -> eyre::Result<()>
             root_frn,
             IndexedFileRecord {
                 is_directory: true,
+                modified_unix_ms: Some(1_735_000_000_000),
+                size_bytes: None,
                 links: vec![],
             },
         ),
@@ -44,6 +48,8 @@ fn base_state_roundtrips_full_identities_links_and_journal() -> eyre::Result<()>
             0xabcd_0000_0000_002a,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: Some(1_735_000_123_456),
+                size_bytes: Some(98_765),
                 links: vec![
                     IndexedFileLink {
                         parent_frn: root_frn,
@@ -141,6 +147,8 @@ fn state_encoding_is_independent_of_map_and_link_order() -> eyre::Result<()> {
         77,
         IndexedFileRecord {
             is_directory: true,
+            modified_unix_ms: None,
+            size_bytes: None,
             links: vec![],
         },
     );
@@ -163,7 +171,7 @@ fn state_decoder_rejects_truncation_flags_lengths_and_trailing_bytes() -> eyre::
         let message = format!("accepted truncated length {end}");
         let _error = IndexState::decode(&bytes[..end]).expect_err(&message);
     }
-    for (offset, invalid) in [(0, b'?'), (8, 2), (25, 2), (42, 2), (59, 2), (64, 0xff)] {
+    for (offset, invalid) in [(0, b'?'), (8, 2), (25, 2), (42, 0x08), (59, 2), (64, 0xff)] {
         let mut corrupt = bytes.clone();
         corrupt[offset] = invalid;
         let message = format!("accepted corrupt byte at {offset}");

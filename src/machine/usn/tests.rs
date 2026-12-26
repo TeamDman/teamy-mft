@@ -12,6 +12,7 @@ fn accumulated_rename_and_hardlink_reasons_require_current_record() {
         usn: 80,
         reason: 0,
         file_attributes: 0,
+        timestamp_unix_ms: None,
         name: String::from("file"),
     };
     for (reason, expected) in [
@@ -162,5 +163,51 @@ fn decode_usn_name_reads_utf16_payload() -> eyre::Result<()> {
         b'a', 0, b'b', 0, b'c', 0,
     ];
     assert_eq!(UsnEvent::decode_name(&record, 6, 6)?, "abc");
+    Ok(())
+}
+
+#[test]
+fn usn_v2_and_v3_records_decode_filetime_timestamp_to_unix_ms() -> eyre::Result<()> {
+    use windows::Win32::System::Ioctl::USN_RECORD_V3;
+
+    let unix_ms: i64 = 1_735_123_456_789;
+    let filetime: i64 = 116_444_736_000_000_000 + unix_ms * 10_000;
+
+    let mut v2 = journal_record(80);
+    let ts_v2 = std::mem::offset_of!(USN_RECORD_V2, TimeStamp);
+    v2[ts_v2..ts_v2 + 8].copy_from_slice(&filetime.to_le_bytes());
+    let parsed_v2 = UsnEvent::from_record_v2(&v2)?;
+    assert_eq!(parsed_v2.timestamp_unix_ms, Some(unix_ms));
+
+    // Zero timestamp decodes to None.
+    let v2_zero = UsnEvent::from_record_v2(&journal_record(80))?;
+    assert_eq!(v2_zero.timestamp_unix_ms, None);
+
+    let name_offset_v3 = std::mem::offset_of!(USN_RECORD_V3, FileName);
+    let mut v3 = vec![0_u8; size_of::<USN_RECORD_V3>()];
+    let v3_len = u32::try_from(v3.len())?;
+    v3[..4].copy_from_slice(&v3_len.to_le_bytes());
+    v3[4..6].copy_from_slice(&3_u16.to_le_bytes());
+    let frn_off = std::mem::offset_of!(USN_RECORD_V3, FileReferenceNumber);
+    let parent_off = std::mem::offset_of!(USN_RECORD_V3, ParentFileReferenceNumber);
+    let usn_off = std::mem::offset_of!(USN_RECORD_V3, Usn);
+    let ts_v3 = std::mem::offset_of!(USN_RECORD_V3, TimeStamp);
+    let reason_off = std::mem::offset_of!(USN_RECORD_V3, Reason);
+    let name_len_off = std::mem::offset_of!(USN_RECORD_V3, FileNameLength);
+    let name_off_field = std::mem::offset_of!(USN_RECORD_V3, FileNameOffset);
+    v3[frn_off..frn_off + 8].copy_from_slice(&42_u64.to_le_bytes());
+    v3[parent_off..parent_off + 8].copy_from_slice(&5_u64.to_le_bytes());
+    v3[usn_off..usn_off + 8].copy_from_slice(&90_i64.to_le_bytes());
+    v3[ts_v3..ts_v3 + 8].copy_from_slice(&filetime.to_le_bytes());
+    v3[reason_off..reason_off + 4].copy_from_slice(&super::USN_REASON_DATA_OVERWRITE.to_le_bytes());
+    v3[name_len_off..name_len_off + 2].copy_from_slice(&2_u16.to_le_bytes());
+    v3[name_off_field..name_off_field + 2]
+        .copy_from_slice(&u16::try_from(name_offset_v3)?.to_le_bytes());
+    v3[name_offset_v3..name_offset_v3 + 2].copy_from_slice(&u16::from(b'y').to_le_bytes());
+    let parsed_v3 = UsnEvent::from_record_v3(&v3)?;
+    assert_eq!(parsed_v3.frn, 42);
+    assert_eq!(parsed_v3.parent_frn, 5);
+    assert_eq!(parsed_v3.timestamp_unix_ms, Some(unix_ms));
+    assert_eq!(parsed_v3.name, "y");
     Ok(())
 }

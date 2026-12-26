@@ -70,6 +70,8 @@ fn incremental_directory_rename_and_hard_links_match_full_projection_and_survive
             20,
             IndexedFileRecord {
                 is_directory: true,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn: 5,
                     name: "docs".into(),
@@ -81,6 +83,8 @@ fn incremental_directory_rename_and_hard_links_match_full_projection_and_survive
             21,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![
                     IndexedFileLink {
                         parent_frn: 20,
@@ -98,6 +102,8 @@ fn incremental_directory_rename_and_hard_links_match_full_projection_and_survive
         let mut state = state_from_graph(cache.path(), DriveLetter::C, graph, &[]);
         let replacement = IndexedFileRecord {
             is_directory: false,
+            modified_unix_ms: None,
+            size_bytes: None,
             links: vec![
                 IndexedFileLink {
                     parent_frn: 20,
@@ -261,6 +267,8 @@ fn cancellation_during_native_reconciliation_preserves_applied_and_durable_state
                     cancellation.request_cancel("cancel native reconciliation test");
                     Ok(Some(IndexedFileRecord {
                         is_directory: false,
+                        modified_unix_ms: None,
+                        size_bytes: None,
                         links: Vec::new(),
                     }))
                 },
@@ -346,6 +354,158 @@ fn cursor_only_overlay_resumes_without_replaying_expired_snapshot_history() -> e
             max_usn: 999,
         }
         .validate_applied(DriveLetter::C, 5, resumed.current_next_usn())?;
+        Ok(())
+    })
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end USN replay scenario exercises live metadata updates, reconciliation, error tolerance, and restart persistence"
+)]
+fn usn_data_overwrite_and_close_update_mtime_and_reconcile_size_across_restart() -> eyre::Result<()>
+{
+    use crate::machine::usn::USN_REASON_BASIC_INFO_CHANGE;
+    use crate::machine::usn::USN_REASON_CLOSE;
+    use crate::machine::usn::USN_REASON_DATA_EXTEND;
+    use crate::machine::usn::USN_REASON_DATA_OVERWRITE;
+
+    CancellationToken::new().with_scope(|scope| {
+        let cache = tempfile::tempdir()?;
+        let mut graph = base_graph();
+        graph.reconcile_record(
+            10,
+            IndexedFileRecord {
+                is_directory: false,
+                modified_unix_ms: Some(1_700_000_000_000),
+                size_bytes: Some(100),
+                links: vec![IndexedFileLink {
+                    parent_frn: 5,
+                    name: String::from("alpha.txt"),
+                    is_deleted: false,
+                }],
+            },
+        )?;
+        graph.reconcile_record(
+            20,
+            IndexedFileRecord {
+                is_directory: true,
+                modified_unix_ms: Some(1_700_000_000_000),
+                size_bytes: None,
+                links: vec![IndexedFileLink {
+                    parent_frn: 5,
+                    name: String::from("folder"),
+                    is_deleted: false,
+                }],
+            },
+        )?;
+        let mut state = state_from_graph(cache.path(), DriveLetter::C, graph, &[]);
+
+        // 1. In-progress DATA_OVERWRITE updates mtime without triggering native reconciliation;
+        //    untracked FRN 999 is ignored; directory BASIC_INFO_CHANGE keeps size_bytes: None.
+        let mut overwrite = event(10, 5, 100, "alpha.txt", USN_REASON_DATA_OVERWRITE, false);
+        overwrite.timestamp_unix_ms = Some(1_700_000_111_000);
+        let mut untracked = event(999, 5, 101, "ghost.txt", USN_REASON_DATA_OVERWRITE, false);
+        untracked.timestamp_unix_ms = Some(1_700_000_222_000);
+        let mut dir_touch = event(20, 5, 102, "folder", USN_REASON_BASIC_INFO_CHANGE, true);
+        dir_touch.timestamp_unix_ms = Some(1_700_000_333_000);
+
+        let applied = state.apply_batch(
+            UsnReadBatch {
+                next_usn: 103,
+                events: vec![overwrite, untracked, dir_touch],
+            },
+            &scope,
+            |_| unreachable!("non-CLOSE overwrite and directory basic-info need no native read"),
+        )?;
+        assert_eq!(applied.len(), 2);
+        assert!(!state.current_graph.records().contains_key(&999));
+        assert_eq!(
+            state.current_graph.records()[&10].modified_unix_ms,
+            Some(1_700_000_111_000)
+        );
+        assert_eq!(state.current_graph.records()[&10].size_bytes, Some(100));
+        assert_eq!(
+            state.current_graph.records()[&20].modified_unix_ms,
+            Some(1_700_000_333_000)
+        );
+        assert_eq!(state.current_graph.records()[&20].size_bytes, None);
+
+        // 2. DATA_EXTEND | CLOSE reconciles exact size and mtime from native MFT record read.
+        let mut close_write = event(
+            10,
+            5,
+            103,
+            "alpha.txt",
+            USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_CLOSE,
+            false,
+        );
+        close_write.timestamp_unix_ms = Some(1_700_000_444_000);
+        let mut reconciliations = 0_usize;
+        state.apply_batch(
+            UsnReadBatch {
+                next_usn: 104,
+                events: vec![close_write],
+            },
+            &scope,
+            |frn| {
+                assert_eq!(frn, 10);
+                reconciliations += 1;
+                Ok(Some(IndexedFileRecord {
+                    is_directory: false,
+                    modified_unix_ms: Some(1_700_000_444_500),
+                    size_bytes: Some(8192),
+                    links: vec![IndexedFileLink {
+                        parent_frn: 5,
+                        name: String::from("alpha.txt"),
+                        is_deleted: false,
+                    }],
+                }))
+            },
+        )?;
+        assert_eq!(reconciliations, 1);
+
+        // Verify live query reflects updated size and modified_unix_ms, and survives flush + restart.
+        let live_rows = state
+            .query(&QueryPlan::new("alpha.txt"), &scope)
+            .map_err(|error| eyre::eyre!(error.message))?;
+        assert_eq!(live_rows.len(), 1);
+        assert_eq!(live_rows[0].frn, Some(10));
+        assert_eq!(live_rows[0].size_bytes, Some(8192));
+        assert_eq!(live_rows[0].modified_unix_ms, Some(1_700_000_444_500));
+
+        state.flush_published(&scope)?;
+        let paths = state.paths.clone();
+        drop(state);
+        let mut resumed = resume_published(cache.path(), paths, &scope)?;
+        let resumed_rows = resumed
+            .query(&QueryPlan::new("alpha.txt"), &scope)
+            .map_err(|error| eyre::eyre!(error.message))?;
+        assert_eq!(resumed_rows, live_rows);
+
+        // 3. Best-effort metadata read error falls back to USN timestamp without aborting batch.
+        let mut fallback_close = event(
+            10,
+            5,
+            104,
+            "alpha.txt",
+            USN_REASON_DATA_OVERWRITE | USN_REASON_CLOSE,
+            false,
+        );
+        fallback_close.timestamp_unix_ms = Some(1_700_000_555_000);
+        resumed.apply_batch(
+            UsnReadBatch {
+                next_usn: 105,
+                events: vec![fallback_close],
+            },
+            &scope,
+            |_| Err(eyre::eyre!("external attribute list")),
+        )?;
+        assert_eq!(
+            resumed.current_graph.records()[&10].modified_unix_ms,
+            Some(1_700_000_555_000)
+        );
+        assert_eq!(resumed.current_graph.records()[&10].size_bytes, Some(8192));
         Ok(())
     })
 }

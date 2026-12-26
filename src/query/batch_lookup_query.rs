@@ -270,6 +270,50 @@ fn collect_substring_hits(
     Ok(hits)
 }
 
+fn collect_frn_hits(
+    parsed: &ParsedSearchIndex<'_>,
+    request: &BatchLookupRequest,
+    normalized_extensions: &[String],
+    scopes: &[(Vec<String>, bool)],
+    cancel: Option<&CancellationScope>,
+) -> eyre::Result<Vec<(u32, u32)>> {
+    let _span = info_span!("batch_lookup_frns", needles = request.needles.len()).entered();
+    let mut hits = Vec::new();
+    for (idx, raw_needle) in request.needles.iter().enumerate() {
+        if idx.is_multiple_of(1024) && cancel.is_some_and(CancellationScope::is_cancelled) {
+            break;
+        }
+        let trimmed = raw_needle.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let frn = if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            u64::from_str_radix(hex, 16)
+        } else {
+            trimmed.parse::<u64>()
+        }
+        .wrap_err_with(|| format!("Invalid FRN needle {trimmed:?} at index {idx}"))?;
+        let needle_index = u32::try_from(idx)
+            .wrap_err_with(|| format!("Batch needle index {idx} does not fit into u32"))?;
+        for row_index in parsed.row_indices_for_frn(frn) {
+            if !normalized_extensions.is_empty() {
+                let terminal = parsed.row_terminal_segment(row_index)?;
+                if !terminal_matches_extensions(terminal.normalized, normalized_extensions) {
+                    continue;
+                }
+            }
+            if !row_matches_scopes(parsed, row_index, scopes)? {
+                continue;
+            }
+            hits.push((needle_index, row_index));
+        }
+    }
+    Ok(hits)
+}
+
 fn collect_index_batch_hits(
     parsed: &ParsedSearchIndex<'_>,
     request: &BatchLookupRequest,
@@ -287,6 +331,9 @@ fn collect_index_batch_hits(
         BatchLookupMode::Substring => {
             collect_substring_hits(parsed, request, normalized_extensions, scopes, cancel)
         }
+        BatchLookupMode::Frn => {
+            collect_frn_hits(parsed, request, normalized_extensions, scopes, cancel)
+        }
     }
 }
 
@@ -299,6 +346,10 @@ fn collect_index_batch_hits(
 ///
 /// Returns an error if reading index tables, compiling the substring automaton, or invoking
 /// `visit` fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "merged base and overlay batch evaluation keeps override suppression and FRN exact-path checks visible in one pass"
+)]
 pub(crate) fn visit_merged_batch_lookup_hits(
     base: &ParsedSearchIndex<'_>,
     overlay: Option<&ParsedSearchIndex<'_>>,
@@ -341,11 +392,14 @@ pub(crate) fn visit_merged_batch_lookup_hits(
             ) {
                 continue;
             }
-            let path = base.row_view(row_index as usize)?.path();
+            let view = base.row_view(row_index as usize)?;
             if visit(BatchLookupHit {
                 needle_index,
-                path,
-                has_deleted_entries,
+                path: view.path(),
+                has_deleted_entries: view.has_deleted_entries,
+                frn: view.frn,
+                size_bytes: view.size_bytes,
+                modified_unix_ms: view.modified_unix_ms,
             })? == ControlFlow::Break(())
             {
                 return Ok(ControlFlow::Break(()));
@@ -369,16 +423,37 @@ pub(crate) fn visit_merged_batch_lookup_hits(
         FxHashMap::with_capacity_and_hasher(base_hits.len() + overlay_hits.len(), FxBuildHasher);
     for (needle_index, row_index) in base_hits {
         let view = base.row_view(row_index as usize)?;
-        merged.insert((needle_index, view.path()), view.has_deleted_entries);
+        let path = view.path();
+        if request.mode == BatchLookupMode::Frn && overlay.find_exact_path_row(&path)?.is_some() {
+            // An overlay row at the same path supersedes the base row even if another FRN now owns it.
+            continue;
+        }
+        merged.insert(
+            (needle_index, path),
+            (
+                view.has_deleted_entries,
+                view.frn,
+                view.size_bytes,
+                view.modified_unix_ms,
+            ),
+        );
     }
     for (needle_index, row_index) in overlay_hits {
         let view = overlay.row_view(row_index as usize)?;
-        merged.insert((needle_index, view.path()), view.has_deleted_entries);
+        merged.insert(
+            (needle_index, view.path()),
+            (
+                view.has_deleted_entries,
+                view.frn,
+                view.size_bytes,
+                view.modified_unix_ms,
+            ),
+        );
     }
 
     let mut ordered = merged
         .into_iter()
-        .filter(|&(_, has_deleted_entries)| {
+        .filter(|&(_, (has_deleted_entries, _, _, _))| {
             should_include_batch_row(
                 request.include_deleted,
                 request.only_deleted,
@@ -386,10 +461,15 @@ pub(crate) fn visit_merged_batch_lookup_hits(
             )
         })
         .map(
-            |((needle_index, path), has_deleted_entries)| BatchLookupHit {
-                needle_index,
-                path,
-                has_deleted_entries,
+            |((needle_index, path), (has_deleted_entries, frn, size_bytes, modified_unix_ms))| {
+                BatchLookupHit {
+                    needle_index,
+                    path,
+                    has_deleted_entries,
+                    frn,
+                    size_bytes,
+                    modified_unix_ms,
+                }
             },
         )
         .collect::<Vec<_>>();
@@ -491,22 +571,37 @@ mod tests {
             SearchIndexPathRow {
                 path: String::from(r"I:\YouTube\Video [yt_dQw4w9WgXcQ].mkv").into(),
                 has_deleted_entries: false,
+                frn: Some(101),
+                modified_unix_ms: Some(1_700_000_000_000),
+                size_bytes: Some(10_000),
             },
             SearchIndexPathRow {
                 path: String::from(r"I:\YouTube\Video [yt_dQw4w9WgXcQ].en.vtt").into(),
                 has_deleted_entries: false,
+                frn: Some(102),
+                modified_unix_ms: Some(1_700_000_000_100),
+                size_bytes: Some(200),
             },
             SearchIndexPathRow {
                 path: String::from(r"D:\Old\Legacy [abc123DEF45].mp4").into(),
                 has_deleted_entries: false,
+                frn: Some(103),
+                modified_unix_ms: Some(1_700_000_000_200),
+                size_bytes: Some(5_000),
             },
             SearchIndexPathRow {
                 path: String::from(r"D:\Old\WrongCase [abc123def45].mp4").into(),
                 has_deleted_entries: false,
+                frn: Some(104),
+                modified_unix_ms: Some(1_700_000_000_300),
+                size_bytes: Some(6_000),
             },
             SearchIndexPathRow {
                 path: String::from(r"G:\X\Post [x_1893204912345678901].mp4").into(),
                 has_deleted_entries: false,
+                frn: Some(105),
+                modified_unix_ms: Some(1_700_000_000_400),
+                size_bytes: Some(7_000),
             },
         ])?;
         let overlay_bytes = build_index(&[
@@ -514,10 +609,16 @@ mod tests {
             SearchIndexPathRow {
                 path: String::from(r"D:\Old\Legacy [abc123DEF45].mp4").into(),
                 has_deleted_entries: true,
+                frn: Some(103),
+                modified_unix_ms: Some(1_700_000_000_200),
+                size_bytes: Some(5_000),
             },
             SearchIndexPathRow {
                 path: String::from(r"G:\IG\Reel [ig_C8xYz_12345].mp4").into(),
                 has_deleted_entries: false,
+                frn: Some(106),
+                modified_unix_ms: Some(1_700_000_000_500),
+                size_bytes: Some(8_000),
             },
         ])?;
 
@@ -546,16 +647,25 @@ mod tests {
                     needle_index: 0,
                     path: String::from(r"I:\YouTube\Video [yt_dQw4w9WgXcQ].mkv").into(),
                     has_deleted_entries: false,
+                    frn: Some(101),
+                    size_bytes: Some(10_000),
+                    modified_unix_ms: Some(1_700_000_000_000),
                 },
                 BatchLookupHit {
                     needle_index: 2,
                     path: String::from(r"G:\X\Post [x_1893204912345678901].mp4").into(),
                     has_deleted_entries: false,
+                    frn: Some(105),
+                    size_bytes: Some(7_000),
+                    modified_unix_ms: Some(1_700_000_000_400),
                 },
                 BatchLookupHit {
                     needle_index: 3,
                     path: String::from(r"G:\IG\Reel [ig_C8xYz_12345].mp4").into(),
                     has_deleted_entries: false,
+                    frn: Some(106),
+                    size_bytes: Some(8_000),
+                    modified_unix_ms: Some(1_700_000_000_500),
                 },
             ]
         );
@@ -568,14 +678,23 @@ mod tests {
             SearchIndexPathRow {
                 path: String::from(r"G:\State\events\yt\dQ\dQw4w9WgXcQ\meta.json").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from(r"G:\Legacy\unbracketed_dQw4w9WgXcQ_clip.webm").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from(r"G:\Legacy\unbracketed_dqw4w9wgxcq_wrong.webm").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
         ])?;
         let base = SearchIndexBytes::new(&base_bytes).parse()?;
@@ -626,6 +745,9 @@ mod tests {
             rows.push(SearchIndexPathRow {
                 path: format!(r"C:\Files\dir_{}\file_{index}.txt", index % 500).into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             });
         }
         for index in 0_u32..50_000 {
@@ -636,6 +758,9 @@ mod tests {
                 )
                 .into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             });
         }
         let build_started = Instant::now();

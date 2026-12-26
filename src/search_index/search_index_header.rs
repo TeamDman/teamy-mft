@@ -25,7 +25,7 @@ pub struct SearchIndexHeader {
 
 impl SearchIndexHeader {
     pub const MAGIC: &'static [u8; 8] = b"TMFTIDX\0";
-    pub const CURRENT_VERSION: u16 = 9;
+    pub const CURRENT_VERSION: u16 = 10;
     const VERSION_BYTES: Range<usize> = Self::MAGIC.len()..Self::MAGIC.len() + size_of::<u16>();
     const FLAGS_BYTES: Range<usize> =
         Self::VERSION_BYTES.end..Self::VERSION_BYTES.end + size_of::<u16>();

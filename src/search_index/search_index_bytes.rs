@@ -27,6 +27,7 @@ mod search_index_path_segment_view;
 mod search_index_posting_iter;
 mod search_index_row_iter;
 mod search_index_serialization_tables;
+mod search_index_terminal_record;
 mod segment_byte_span;
 
 pub use cached_search_index_layout::CachedSearchIndexLayout;
@@ -45,17 +46,27 @@ pub use search_index_path_segment_view::SearchIndexPathSegmentView;
 pub use search_index_posting_iter::SearchIndexPostingIter;
 pub use search_index_row_iter::SearchIndexRowIter;
 use search_index_serialization_tables::SearchIndexSerializationTables;
+use search_index_terminal_record::SearchIndexTerminalRecord;
 use segment_byte_span::SegmentByteSpan;
 
-const SEARCH_INDEX_BODY_PREFIX_LEN: usize = 13 * 4;
+const SEARCH_INDEX_BODY_PREFIX_LEN: usize = 14 * 4;
 const SEARCH_INDEX_SEGMENT_LEN_PREFIX: usize = 4 + 4;
 const SEARCH_INDEX_EXTENSION_SUFFIX_LEN_PREFIX: usize = 4;
 const SEARCH_INDEX_TRIGRAM_LEN: usize = 3;
 const SEARCH_INDEX_NODE_LEN: usize = 4 + 4;
-const SEARCH_INDEX_TERMINAL_LEN: usize = 4 + 1;
+const SEARCH_INDEX_TERMINAL_LEN: usize = 4 + 1 + 8 + 8 + 8;
 const SEARCH_INDEX_POSTING_RANGE_LEN: usize = 4 + 4;
 const SEARCH_INDEX_POSTING_ROW_LEN: usize = 4;
+const SEARCH_INDEX_FRN_ENTRY_LEN: usize = 8 + 4;
 const NO_PARENT_NODE: u32 = u32::MAX;
+const TERMINAL_FLAG_DELETED: u8 = 1 << 0;
+const TERMINAL_FLAG_HAS_FRN: u8 = 1 << 1;
+const TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS: u8 = 1 << 2;
+const TERMINAL_FLAG_HAS_SIZE_BYTES: u8 = 1 << 3;
+const TERMINAL_FLAGS_MASK: u8 = TERMINAL_FLAG_DELETED
+    | TERMINAL_FLAG_HAS_FRN
+    | TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS
+    | TERMINAL_FLAG_HAS_SIZE_BYTES;
 
 /// Borrowed encoded index bytes; parsing checks the header and table layout.
 #[derive(Debug, Clone, Copy)]
@@ -286,6 +297,7 @@ impl<'a> SearchIndexBytes<'a> {
                     trigram_posting_segment_ids: body_prefix.trigram_posting_segment_id_count,
                     bracketed_token_posting_row_ids: body_prefix
                         .bracketed_token_posting_row_id_count,
+                    frn_entries: body_prefix.frn_entry_count,
                 },
             )?
         };
@@ -335,6 +347,8 @@ impl<'a> SearchIndexBytes<'a> {
             bracketed_token_posting_range_offset: layout.bracketed_token_posting_range,
             bracketed_token_posting_row_id_offset: layout.bracketed_token_posting_row_id,
             bracketed_token_posting_row_id_count: body_prefix.bracketed_token_posting_row_id_count,
+            frn_index_offset: layout.frn_index,
+            frn_entry_count: body_prefix.frn_entry_count,
         })
     }
 
@@ -471,6 +485,32 @@ impl<'a> SearchIndexBytes<'a> {
             bytes[offset + 1],
             bytes[offset + 2],
             bytes[offset + 3],
+        ])
+    }
+
+    pub(super) fn read_u64_at(bytes: &[u8], offset: usize) -> u64 {
+        u64::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ])
+    }
+
+    pub(super) fn read_i64_at(bytes: &[u8], offset: usize) -> i64 {
+        i64::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
         ])
     }
 }

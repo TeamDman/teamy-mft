@@ -4,6 +4,7 @@ use crate::domain::DriveLetter;
 use crate::machine::DriveArtifactInfo;
 use crate::machine::MachineConfig;
 use crate::query::BatchLookupHit;
+use crate::query::BatchLookupMode;
 use crate::query::BatchLookupRequest;
 use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
@@ -17,10 +18,12 @@ use crate::search_index::MappedSearchIndex;
 use crate::search_index::search_index_bytes::CachedSearchIndexLayout;
 use crate::search_index::search_index_bytes::ParsedSearchIndex;
 use crate::search_index::search_index_bytes::SearchIndexBytes;
+use crate::windows_utils::storage::DriveLetterPattern;
 use eyre::Context;
 use eyre::ContextCompat;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::path::Path;
 use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
 use tracing::info_span;
@@ -181,6 +184,141 @@ impl QuerySession {
         }
 
         Ok(())
+    }
+
+    /// Resolve a 64-bit NTFS file reference number on `drive` in O(log N) using cached drive
+    /// layouts (or daemon RPC when configured). Hard-linked files return all matching paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the drive index cannot be loaded or queried.
+    pub fn lookup_frn(
+        &mut self,
+        drive: DriveLetter,
+        frn: u64,
+        include_deleted: bool,
+        cancel: &CancellationScope,
+    ) -> eyre::Result<Vec<QueryResultRow>> {
+        let _guard = info_span!("lookup_frn", drive = %drive, frn).entered();
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        let request = BatchLookupRequest {
+            needles: vec![frn.to_string()],
+            mode: BatchLookupMode::Frn,
+            drive_letter_pattern: DriveLetterPattern(drive.to_string()),
+            include_deleted,
+            ..BatchLookupRequest::default()
+        };
+        let mut rows = Vec::new();
+        match self.backend {
+            QuerySessionBackend::Local => {
+                let _ =
+                    self.cached_drive(drive)?
+                        .visit_batch_hits(&request, &[], cancel, |hit| {
+                            rows.push(QueryResultRow {
+                                path: hit.path,
+                                has_deleted_entries: hit.has_deleted_entries,
+                                is_filtered: false,
+                                frn: hit.frn,
+                                size_bytes: hit.size_bytes,
+                                modified_unix_ms: hit.modified_unix_ms,
+                            });
+                            Ok(ControlFlow::Continue(()))
+                        })?;
+            }
+            QuerySessionBackend::DaemonRpc => {
+                let mut collect = |hit: BatchLookupHit| {
+                    rows.push(QueryResultRow {
+                        path: hit.path,
+                        has_deleted_entries: hit.has_deleted_entries,
+                        is_filtered: false,
+                        frn: hit.frn,
+                        size_bytes: hit.size_bytes,
+                        modified_unix_ms: hit.modified_unix_ms,
+                    });
+                    Ok(ControlFlow::Continue(()))
+                };
+                QueryRuntime::daemon_rpc().visit_batch_hits_dyn(request, cancel, &mut collect)?;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Return the newest `modified_unix_ms` among live entries under `prefix`, excluding any
+    /// entry with a path segment below `prefix` matching `excluded_segments` (case-insensitive).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `prefix` is not an absolute Windows drive path or if querying fails.
+    pub fn subtree_max_modified_unix_ms(
+        &mut self,
+        prefix: impl AsRef<Path>,
+        excluded_segments: &[&str],
+        cancel: &CancellationScope,
+    ) -> eyre::Result<Option<i64>> {
+        let _guard = info_span!("subtree_max_modified_unix_ms").entered();
+        cancel.bail_if_cancelled()?;
+        let raw = prefix.as_ref().to_string_lossy();
+        let trimmed = raw
+            .strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix(r"\??\"))
+            .unwrap_or(raw.as_ref());
+        let drive = DriveLetter::from_absolute_windows_path(Path::new(trimmed))?;
+        let prefix_components = trimmed
+            .split(['\\', '/'])
+            .filter(|segment| !segment.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        let excluded = excluded_segments
+            .iter()
+            .map(|segment| segment.to_lowercase())
+            .collect::<Vec<_>>();
+
+        match self.backend {
+            QuerySessionBackend::Local => self.cached_drive(drive)?.subtree_max_modified_unix_ms(
+                &prefix_components,
+                &excluded,
+                cancel,
+            ),
+            QuerySessionBackend::DaemonRpc => {
+                let plan = QueryPlan {
+                    r#in: vec![trimmed.to_owned()],
+                    drive_letter_pattern: DriveLetterPattern(drive.to_string()),
+                    ..QueryPlan::default()
+                };
+                let prefix_depth = prefix_components.len();
+                let mut max_modified: Option<i64> = None;
+                self.visit_rows(plan, cancel, |row| {
+                    if row.has_deleted_entries {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    let Some(modified) = row.modified_unix_ms else {
+                        return Ok(ControlFlow::Continue(()));
+                    };
+                    if max_modified.is_some_and(|current| modified <= current) {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    if !excluded.is_empty()
+                        && row
+                            .path
+                            .as_str()
+                            .split(['\\', '/'])
+                            .filter(|segment| !segment.is_empty())
+                            .skip(prefix_depth)
+                            .any(|segment| {
+                                let lower = segment.to_lowercase();
+                                excluded.iter().any(|item| item == &lower)
+                            })
+                    {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    max_modified = Some(modified);
+                    Ok(ControlFlow::Continue(()))
+                })?;
+                Ok(max_modified)
+            }
+        }
     }
 
     fn visit_published_index_batch_hits(
@@ -446,6 +584,44 @@ impl CachedPublishedDriveQuery {
                 self.drive
             )
         })
+    }
+
+    fn subtree_max_modified_unix_ms(
+        &self,
+        prefix_components: &[String],
+        excluded_segments: &[String],
+        cancel: &CancellationScope,
+    ) -> eyre::Result<Option<i64>> {
+        let base_parsed = ParsedSearchIndex::from_cached_layout(
+            self.base_index.bytes(),
+            self.base_layout.clone(),
+        )
+        .wrap_err_with(|| {
+            format!(
+                "failed preparing cached base index for drive {}",
+                self.drive
+            )
+        })?;
+        let overlay_parsed = self
+            .overlay_index
+            .as_ref()
+            .map(|(mapped, layout)| {
+                ParsedSearchIndex::from_cached_layout(mapped.bytes(), layout.clone())
+            })
+            .transpose()
+            .wrap_err_with(|| {
+                format!(
+                    "failed preparing cached overlay index for drive {}",
+                    self.drive
+                )
+            })?;
+        ParsedSearchIndex::merged_subtree_max_modified_unix_ms(
+            &base_parsed,
+            overlay_parsed.as_ref(),
+            prefix_components,
+            excluded_segments,
+            Some(cancel),
+        )
     }
 }
 

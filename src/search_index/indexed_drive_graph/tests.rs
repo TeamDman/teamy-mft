@@ -10,6 +10,8 @@ fn fixture() -> IndexedDriveGraph {
                 5,
                 IndexedFileRecord {
                     is_directory: true,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: Vec::new(),
                 },
             ),
@@ -17,6 +19,8 @@ fn fixture() -> IndexedDriveGraph {
                 10,
                 IndexedFileRecord {
                     is_directory: true,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: vec![IndexedFileLink {
                         parent_frn: 5,
                         name: "docs".into(),
@@ -28,6 +32,8 @@ fn fixture() -> IndexedDriveGraph {
                 20,
                 IndexedFileRecord {
                     is_directory: false,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: vec![IndexedFileLink {
                         parent_frn: 10,
                         name: "report.txt".into(),
@@ -39,6 +45,8 @@ fn fixture() -> IndexedDriveGraph {
                 30,
                 IndexedFileRecord {
                     is_directory: false,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: vec![IndexedFileLink {
                         parent_frn: 5,
                         name: "unrelated.txt".into(),
@@ -58,6 +66,7 @@ fn topology_event(frn: u64, parent_frn: u64, name: &str, reason: u32, directory:
         usn: 1,
         reason,
         file_attributes: if directory { 0x10 } else { 0 },
+        timestamp_unix_ms: None,
         name: name.into(),
     }
 }
@@ -200,6 +209,8 @@ fn hard_link_reconciliation_preserves_deleted_name_and_other_live_names() {
             20,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![
                     IndexedFileLink {
                         parent_frn: 10,
@@ -267,6 +278,8 @@ fn invalid_record_reconciliation_leaves_graph_unchanged() {
             20,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn: 5,
                     name: "bad\\name".into(),
@@ -282,6 +295,8 @@ fn invalid_record_reconciliation_leaves_graph_unchanged() {
             5,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: Vec::new(),
             },
         )
@@ -300,6 +315,8 @@ fn missing_parents_and_cycles_do_not_invent_paths() {
                     40,
                     IndexedFileRecord {
                         is_directory: true,
+                        modified_unix_ms: None,
+                        size_bytes: None,
                         links: vec![IndexedFileLink {
                             parent_frn: 41,
                             name: "cycle-a".into(),
@@ -313,6 +330,8 @@ fn missing_parents_and_cycles_do_not_invent_paths() {
                     41,
                     IndexedFileRecord {
                         is_directory: true,
+                        modified_unix_ms: None,
+                        size_bytes: None,
                         links: vec![IndexedFileLink {
                             parent_frn: 40,
                             name: "cycle-b".into(),
@@ -326,6 +345,8 @@ fn missing_parents_and_cycles_do_not_invent_paths() {
                     50,
                     IndexedFileRecord {
                         is_directory: false,
+                        modified_unix_ms: None,
+                        size_bytes: None,
                         links: vec![IndexedFileLink {
                             parent_frn: 999,
                             name: "orphan".into(),

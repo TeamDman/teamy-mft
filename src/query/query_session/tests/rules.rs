@@ -15,18 +15,30 @@ fn wildcard_query_ignores_stray_rule_files_on_disk() -> eyre::Result<()> {
             SearchIndexPathRow {
                 path: bad_rule_path.to_string_lossy().into_owned().into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: exclude_all_path.to_string_lossy().into_owned().into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: r"C:\Photos\20181226_145513.jpg".into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: r"C:\Recipes\hotsauce.txt".into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
         ],
     )?;
@@ -55,10 +67,16 @@ fn explicit_filter_rules_control_visibility_in_published_session() -> eyre::Resu
             SearchIndexPathRow {
                 path: r"C:\Repos\alpha\src\main.rs".into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: r"C:\Repos\alpha\target\debug\main.rs".into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
         ],
     )?;
@@ -113,6 +131,9 @@ fn invalid_explicit_filter_rules_keep_their_error() -> eyre::Result<()> {
         &[SearchIndexPathRow {
             path: r"C:\Recipes\hotsauce.txt".into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         }],
     )?;
     let plan = QueryPlan {

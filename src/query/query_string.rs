@@ -234,14 +234,23 @@ mod tests {
             SearchIndexPathRow {
                 path: String::from("C:\\src\\flower.jar").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from("C:\\pkg\\flowchart.txt").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from("C:\\pkg\\trees.zip").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
         ];
         let bytes = SearchIndexBytesMut::from_rows(

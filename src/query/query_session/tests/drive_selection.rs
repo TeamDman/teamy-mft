@@ -10,6 +10,9 @@ fn wildcard_query_warns_for_missing_drive_and_returns_indexed_rows() -> eyre::Re
         &[SearchIndexPathRow {
             path: r"C:\Repos\Cargo.toml".into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         }],
     )?;
     let warnings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -36,6 +39,9 @@ fn explicit_drives_require_every_selected_index() -> eyre::Result<()> {
         &[SearchIndexPathRow {
             path: r"C:\Repos\Cargo.toml".into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         }],
     )?;
     for pattern in ["L", "CL"] {
@@ -120,6 +126,9 @@ fn wildcard_query_does_not_hide_corrupt_overlay_or_invalid_filter_rule() -> eyre
         &[SearchIndexPathRow {
             path: r"C:\Repos\Cargo.toml".into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         }],
     )?;
     std::fs::write(

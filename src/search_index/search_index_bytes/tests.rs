@@ -47,6 +47,9 @@ fn persisted_state_roundtrips_without_changing_query_rows() -> eyre::Result<()> 
     let rows = vec![SearchIndexPathRow {
         path: String::from("C:\\one.txt").into(),
         has_deleted_entries: true,
+        frn: None,
+        modified_unix_ms: None,
+        size_bytes: None,
     }];
     let journal = IndexedJournalCursor {
         volume_serial_number: 9,
@@ -154,10 +157,16 @@ fn segment_dictionary_and_parent_chain_roundtrip() -> eyre::Result<()> {
         SearchIndexPathRow {
             path: String::from("C:\\src\\target\\foo.txt").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\pkg\\target\\bar.txt").into(),
             has_deleted_entries: true,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
     ];
 
@@ -213,10 +222,13 @@ fn segment_dictionary_and_parent_chain_roundtrip() -> eyre::Result<()> {
 }
 
 #[test]
-fn snapshot_small_index_bytes_v9_roundtrips() -> eyre::Result<()> {
+fn snapshot_small_index_bytes_v10_roundtrips() -> eyre::Result<()> {
     let rows = vec![SearchIndexPathRow {
         path: String::from(VIRTUAL_SNAPSHOT_TEST_PATH).into(),
         has_deleted_entries: false,
+        frn: Some((2_u64 << 48) | 0x0063),
+        modified_unix_ms: Some(1_735_000_123_456),
+        size_bytes: Some(4096),
     }];
 
     let bytes = SearchIndexBytesMut::from_rows(
@@ -264,10 +276,16 @@ fn trusted_query_parse_matches_validated_parse_for_well_formed_index() -> eyre::
         SearchIndexPathRow {
             path: String::from("C:\\src\\flower.jar").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\pkg\\trees.zip").into(),
             has_deleted_entries: true,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
     ];
 
@@ -315,14 +333,23 @@ fn extension_postings_group_segments_by_normalized_suffix() -> eyre::Result<()> 
         SearchIndexPathRow {
             path: String::from("C:\\src\\flower.jar").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\pkg\\trees.jar").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\pkg\\notes.txt").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
     ];
 
@@ -365,14 +392,23 @@ fn extension_postings_match_only_terminal_segments() -> eyre::Result<()> {
         SearchIndexPathRow {
             path: String::from("C:\\repo\\project.git").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\repo\\.git\\objects\\pack\\pack-a.rev").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\repo\\.git\\refs\\remotes\\origin\\main").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
     ];
 
@@ -403,14 +439,23 @@ fn trigram_postings_group_segments_by_normalized_trigram() -> eyre::Result<()> {
         SearchIndexPathRow {
             path: String::from("C:\\src\\flower.jar").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\pkg\\flowchart.txt").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\pkg\\trees.zip").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
     ];
 
@@ -457,14 +502,23 @@ fn normalized_segment_trie_groups_all_display_casing_variants() -> eyre::Result<
         SearchIndexPathRow {
             path: String::from("C:\\Repo\\README.md").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\Other\\readme.md").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\Third\\ReadMe.MD").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
     ];
 
@@ -503,10 +557,16 @@ fn bracketed_token_postings_index_raw_and_prefixed_ids() -> eyre::Result<()> {
         SearchIndexPathRow {
             path: String::from("I:\\YouTube\\Song [yt_dQw4w9WgXcQ].mkv").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("D:\\Legacy\\Song [dQw4w9WgXcQ].mp4").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from(
@@ -514,10 +574,16 @@ fn bracketed_token_postings_index_raw_and_prefixed_ids() -> eyre::Result<()> {
             )
             .into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\Archive\\Clip [ig_C8xYz_12345].mp4").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
     ];
 
@@ -564,6 +630,137 @@ fn bracketed_token_postings_index_raw_and_prefixed_ids() -> eyre::Result<()> {
     );
     assert!(parsed.bracketed_token_postings("doesnotexist")?.is_none());
 
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "v10 metadata round-trip test verifies valid encoding, O(1)/O(log N) lookups, and corruption diagnostics on one fixture"
+)]
+fn v10_metadata_and_frn_index_roundtrip_and_corruption_checks() -> eyre::Result<()> {
+    let hardlink_frn = (5_u64 << 48) | 0x002a;
+    let dir_frn = (1_u64 << 48) | 0x0010;
+    let empty_frn = (2_u64 << 48) | 0x0011;
+    let rows = vec![
+        SearchIndexPathRow {
+            path: String::from(r"C:\Dir").into(),
+            has_deleted_entries: false,
+            frn: Some(dir_frn),
+            modified_unix_ms: Some(0),
+            size_bytes: None,
+        },
+        SearchIndexPathRow {
+            path: String::from(r"C:\Dir\link_a.bin").into(),
+            has_deleted_entries: false,
+            frn: Some(hardlink_frn),
+            modified_unix_ms: Some(1_735_123_456_789),
+            size_bytes: Some(65_536),
+        },
+        SearchIndexPathRow {
+            path: String::from(r"C:\Dir\link_b.bin").into(),
+            has_deleted_entries: false,
+            frn: Some(hardlink_frn),
+            modified_unix_ms: Some(1_735_123_456_789),
+            size_bytes: Some(65_536),
+        },
+        SearchIndexPathRow {
+            path: String::from(r"C:\Dir\empty_old.txt").into(),
+            has_deleted_entries: true,
+            frn: Some(empty_frn),
+            modified_unix_ms: Some(-86_400_000),
+            size_bytes: Some(0),
+        },
+        SearchIndexPathRow {
+            path: String::from(r"C:\Dir\no_meta.txt").into(),
+            has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
+        },
+    ];
+
+    let bytes = SearchIndexBytesMut::from_rows(
+        SearchIndexHeader::new(
+            DriveLetter::C,
+            Information::new::<byte>(4096),
+            u64::try_from(rows.len())?,
+        ),
+        &rows,
+    )?
+    .into_inner()?;
+    let parsed = SearchIndexBytes::new(&bytes).parse()?;
+
+    let decoded = parsed
+        .row_views()
+        .map(|row| row.map(super::SearchIndexPathRowView::to_owned))
+        .collect::<eyre::Result<Vec<_>>>()?;
+    assert_eq!(decoded, rows);
+
+    // Direct O(1) per-row metadata accessors match full row views.
+    assert_eq!(parsed.row_frn(0)?, Some(dir_frn));
+    assert_eq!(parsed.row_modified_unix_ms(0)?, Some(0));
+    assert_eq!(parsed.row_size_bytes(0)?, None);
+    assert_eq!(parsed.row_frn(3)?, Some(empty_frn));
+    assert_eq!(parsed.row_modified_unix_ms(3)?, Some(-86_400_000));
+    assert_eq!(parsed.row_size_bytes(3)?, Some(0));
+    assert_eq!(parsed.row_frn(4)?, None);
+    assert_eq!(parsed.row_modified_unix_ms(4)?, None);
+    assert_eq!(parsed.row_size_bytes(4)?, None);
+
+    // O(log N) FRN lookup returns both hard links and empty for missing FRN.
+    assert_eq!(parsed.row_indices_for_frn(hardlink_frn), vec![1, 2]);
+    assert_eq!(parsed.row_indices_for_frn(dir_frn), vec![0]);
+    assert_eq!(parsed.row_indices_for_frn(empty_frn), vec![3]);
+    assert_eq!(parsed.row_indices_for_frn(999_999), Vec::<u32>::new());
+
+    // Corrupting reserved terminal flags fails validated parsing.
+    let mut bad_flags = bytes.clone();
+    let flag_offset = parsed.cached_layout().terminal_offset + 4;
+    bad_flags[flag_offset] |= 0x80;
+    assert!(
+        SearchIndexBytes::new(&bad_flags)
+            .parse()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid metadata flags")
+    );
+
+    // Corrupting absent size payload fails validated parsing.
+    let mut bad_absent = bytes.clone();
+    let absent_size_offset = parsed.cached_layout().terminal_offset + 21;
+    bad_absent[absent_size_offset] = 1;
+    assert!(
+        SearchIndexBytes::new(&bad_absent)
+            .parse()
+            .unwrap_err()
+            .to_string()
+            .contains("absent size payload")
+    );
+
+    // Corrupting FRN table row mapping fails validated parsing.
+    let first_frn_row_offset = parsed.cached_layout().frn_index_offset + 8;
+    let mut bad_frn_map = bytes;
+    bad_frn_map[first_frn_row_offset..first_frn_row_offset + 4]
+        .copy_from_slice(&4_u32.to_le_bytes());
+    assert!(
+        SearchIndexBytes::new(&bad_frn_map)
+            .parse()
+            .unwrap_err()
+            .to_string()
+            .contains("FRN entry")
+    );
+
+    // v9 indexes are rejected cleanly with unsupported version diagnostic.
+    let mut v9_prefix = SEARCH_INDEX_MAGIC.to_vec();
+    v9_prefix.extend_from_slice(&9_u16.to_le_bytes());
+    assert!(
+        SearchIndexBytes::new(&v9_prefix)
+            .parse()
+            .unwrap_err()
+            .to_string()
+            .contains("Unsupported search index version 9")
+    );
     Ok(())
 }
 

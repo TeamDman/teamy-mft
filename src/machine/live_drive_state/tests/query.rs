@@ -9,6 +9,8 @@ fn live_query_filters_projected_paths_by_query_text() -> eyre::Result<()> {
             11,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn: 5,
                     name: String::from("music.flac"),
@@ -65,6 +67,8 @@ fn live_query_limit_applies_after_deleted_filtering() -> eyre::Result<()> {
             11,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn: 5,
                     name: String::from("beta.txt"),
@@ -107,6 +111,8 @@ fn live_query_only_deleted_preserves_deleted_state_filtering() -> eyre::Result<(
             11,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn: 5,
                     name: String::from("beta.txt"),
@@ -276,6 +282,8 @@ fn live_query_preserves_filtered_row_semantics() -> eyre::Result<()> {
             11,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn: 5,
                     name: String::from("filtered_music.txt"),
@@ -287,6 +295,8 @@ fn live_query_preserves_filtered_row_semantics() -> eyre::Result<()> {
             12,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn: 5,
                     name: String::from("visible_music.txt"),

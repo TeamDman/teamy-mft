@@ -28,6 +28,12 @@ pub enum IndexState {
 }
 
 impl IndexState {
+    const RECORD_FLAG_DIRECTORY: u8 = 1 << 0;
+    const RECORD_FLAG_HAS_MODIFIED_UNIX_MS: u8 = 1 << 1;
+    const RECORD_FLAG_HAS_SIZE_BYTES: u8 = 1 << 2;
+    const RECORD_FLAGS_MASK: u8 = Self::RECORD_FLAG_DIRECTORY
+        | Self::RECORD_FLAG_HAS_MODIFIED_UNIX_MS
+        | Self::RECORD_FLAG_HAS_SIZE_BYTES;
     const RECORD_PREFIX_LEN: usize = size_of::<u64>() + size_of::<u8>() + size_of::<u64>();
     const LINK_PREFIX_LEN: usize = size_of::<u64>() + size_of::<u8>() + size_of::<u32>();
 
@@ -156,7 +162,20 @@ impl IndexState {
                 None => record.validate()?,
             }
             bytes.extend_from_slice(&frn.to_le_bytes());
-            bytes.push(u8::from(record.is_directory));
+            let mut flags = u8::from(record.is_directory);
+            if record.modified_unix_ms.is_some() {
+                flags |= Self::RECORD_FLAG_HAS_MODIFIED_UNIX_MS;
+            }
+            if record.size_bytes.is_some() {
+                flags |= Self::RECORD_FLAG_HAS_SIZE_BYTES;
+            }
+            bytes.push(flags);
+            if let Some(modified_unix_ms) = record.modified_unix_ms {
+                bytes.extend_from_slice(&modified_unix_ms.to_le_bytes());
+            }
+            if let Some(size_bytes) = record.size_bytes {
+                bytes.extend_from_slice(&size_bytes.to_le_bytes());
+            }
             bytes.extend_from_slice(&u64::try_from(record.links.len())?.to_le_bytes());
             let mut links = record.links.iter().collect::<Vec<_>>();
             links.sort_unstable_by(|left, right| {
@@ -192,7 +211,21 @@ impl IndexState {
             }
             let frn = u64::from_le_bytes(Self::read_array(bytes, cursor)?);
             let flags = Self::read_array::<1>(bytes, cursor)?[0];
-            eyre::ensure!(flags <= 1, "Invalid indexed file record flags {flags}");
+            eyre::ensure!(
+                flags & !Self::RECORD_FLAGS_MASK == 0,
+                "Invalid indexed file record flags {flags}"
+            );
+            let is_directory = flags & Self::RECORD_FLAG_DIRECTORY != 0;
+            let modified_unix_ms = if flags & Self::RECORD_FLAG_HAS_MODIFIED_UNIX_MS != 0 {
+                Some(i64::from_le_bytes(Self::read_array(bytes, cursor)?))
+            } else {
+                None
+            };
+            let size_bytes = if flags & Self::RECORD_FLAG_HAS_SIZE_BYTES != 0 {
+                Some(u64::from_le_bytes(Self::read_array(bytes, cursor)?))
+            } else {
+                None
+            };
             let link_count = usize::try_from(u64::from_le_bytes(Self::read_array(bytes, cursor)?))?;
             eyre::ensure!(
                 link_count <= bytes.len().saturating_sub(*cursor) / Self::LINK_PREFIX_LEN,
@@ -226,7 +259,9 @@ impl IndexState {
                     .then_with(|| left.is_deleted.cmp(&right.is_deleted))
             });
             let record = IndexedFileRecord {
-                is_directory: flags != 0,
+                is_directory,
+                modified_unix_ms,
+                size_bytes,
                 links,
             };
             match cancel {

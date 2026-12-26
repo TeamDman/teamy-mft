@@ -71,7 +71,7 @@ pub struct LiveDriveState {
     cursor: IndexedJournalCursor,
     current_graph: IndexedDriveGraph,
     delta_records: FxHashMap<u64, IndexedFileRecord>,
-    overlay_rows: BTreeMap<Pathlike, bool>,
+    overlay_rows: BTreeMap<Pathlike, SearchIndexPathRow>,
     overlay_index_bytes_cache: Option<Vec<u8>>,
     overlay_layout_cache: Option<CachedSearchIndexLayout>,
     published_dirty: bool,
@@ -191,7 +191,7 @@ impl LiveDriveState {
             for row in SearchIndexBytes::new(overlay.bytes()).row_views()? {
                 cancel.bail_if_cancelled()?;
                 let row = row?.to_owned();
-                overlay_rows.insert(row.path, row.has_deleted_entries);
+                overlay_rows.insert(row.path.clone(), row);
             }
             cursor = saved;
             delta_records = delta.records;
@@ -269,6 +269,7 @@ impl LiveDriveState {
                 reason: event.reason,
                 reason_names: event.reason_names(),
                 is_directory: event.is_directory(),
+                timestamp_unix_ms: event.timestamp_unix_ms,
                 name: event.name,
                 projected_paths,
             });
@@ -334,14 +335,7 @@ impl LiveDriveState {
             return Ok(());
         }
         cancel.bail_if_cancelled()?;
-        let rows = self
-            .overlay_rows
-            .iter()
-            .map(|(path, &has_deleted_entries)| SearchIndexPathRow {
-                path: path.clone(),
-                has_deleted_entries,
-            })
-            .collect::<Vec<_>>();
+        let rows = self.overlay_rows.values().cloned().collect::<Vec<_>>();
         let bytes = SearchIndexBytesMut::from_owned_rows(
             SearchIndexHeader::new(
                 self.drive_letter,

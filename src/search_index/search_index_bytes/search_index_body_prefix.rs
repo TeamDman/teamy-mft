@@ -16,6 +16,7 @@ pub(super) struct SearchIndexBodyPrefix {
     pub(super) extension_posting_row_id_count: usize,
     pub(super) trigram_posting_segment_id_count: usize,
     pub(super) bracketed_token_posting_row_id_count: usize,
+    pub(super) frn_entry_count: usize,
     pub(super) trie_start: usize,
     pub(super) trie_len: usize,
     pub(super) bracketed_token_trie_start: usize,
@@ -41,6 +42,7 @@ impl SearchIndexBodyPrefix {
             SearchIndexBytes::read_u32(bytes, &mut cursor) as usize;
         let bracketed_token_posting_row_id_count =
             SearchIndexBytes::read_u32(bytes, &mut cursor) as usize;
+        let frn_entry_count = SearchIndexBytes::read_u32(bytes, &mut cursor) as usize;
 
         let trie_start = cursor;
         let trie_end = trie_start
@@ -81,6 +83,7 @@ impl SearchIndexBodyPrefix {
             extension_posting_row_id_count,
             trigram_posting_segment_id_count,
             bracketed_token_posting_row_id_count,
+            frn_entry_count,
             trie_start,
             trie_len,
             bracketed_token_trie_start,

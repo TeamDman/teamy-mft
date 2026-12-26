@@ -10,6 +10,9 @@ pub struct QueryResultRow {
     pub path: Pathlike,
     pub has_deleted_entries: bool,
     pub is_filtered: bool,
+    pub frn: Option<u64>,
+    pub size_bytes: Option<u64>,
+    pub modified_unix_ms: Option<i64>,
 }
 
 // SAFETY: `QueryResultRow` owns all of its fields and does not expose borrowed

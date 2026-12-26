@@ -8,6 +8,7 @@
     reason = "Windows USN journal IOCTL interop requires raw pointer and integer conversion boilerplate"
 )]
 
+use crate::mft::filetime_to_unix_ms;
 use eyre::Context;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Ioctl::USN_REASON_BASIC_INFO_CHANGE;
@@ -51,6 +52,8 @@ pub struct UsnEvent {
     pub reason: u32,
     /// File attribute bits captured with this event, including directory identity.
     pub file_attributes: u32,
+    /// Journal record timestamp converted from Windows FILETIME to Unix milliseconds, if present.
+    pub timestamp_unix_ms: Option<i64>,
     /// One filename component, not a resolved path or complete hard-link set.
     pub name: String,
 }
@@ -70,6 +73,28 @@ impl UsnEvent {
                 | USN_REASON_RENAME_NEW_NAME
                 | USN_REASON_HARD_LINK_CHANGE)
             != 0
+    }
+
+    /// Whether this event updates tracked file timestamps or data size metadata.
+    #[must_use]
+    pub fn affects_metadata(&self) -> bool {
+        self.reason
+            & (USN_REASON_DATA_OVERWRITE
+                | USN_REASON_DATA_EXTEND
+                | USN_REASON_DATA_TRUNCATION
+                | USN_REASON_BASIC_INFO_CHANGE
+                | USN_REASON_CLOSE)
+            != 0
+    }
+
+    /// Whether a closed data mutation should reconcile logical file size and mtime from the MFT.
+    #[must_use]
+    pub fn should_reconcile_metadata(&self) -> bool {
+        !self.is_directory()
+            && self.reason & USN_REASON_CLOSE != 0
+            && self.reason
+                & (USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION)
+                != 0
     }
 
     #[must_use]
@@ -137,6 +162,9 @@ impl UsnEvent {
             usn: u64::try_from(record.Usn)?,
             reason: record.Reason,
             file_attributes: record.FileAttributes,
+            timestamp_unix_ms: u64::try_from(record.TimeStamp)
+                .ok()
+                .and_then(filetime_to_unix_ms),
             name: Self::decode_name(
                 record_bytes,
                 record.FileNameOffset as usize,
@@ -171,6 +199,9 @@ impl UsnEvent {
             usn: u64::try_from(record.Usn)?,
             reason: record.Reason,
             file_attributes: record.FileAttributes,
+            timestamp_unix_ms: u64::try_from(record.TimeStamp)
+                .ok()
+                .and_then(filetime_to_unix_ms),
             name: Self::decode_name(
                 record_bytes,
                 record.FileNameOffset as usize,

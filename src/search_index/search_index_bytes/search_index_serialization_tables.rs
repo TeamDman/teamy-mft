@@ -1,6 +1,11 @@
 use super::NO_PARENT_NODE;
 use super::SEARCH_INDEX_TRIGRAM_LEN;
 use super::SearchIndexNodeRecord;
+use super::SearchIndexTerminalRecord;
+use super::TERMINAL_FLAG_DELETED;
+use super::TERMINAL_FLAG_HAS_FRN;
+use super::TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS;
+use super::TERMINAL_FLAG_HAS_SIZE_BYTES;
 use super::bracketed_tokens::for_each_bracketed_token;
 use crate::search_index::SearchIndexHeader;
 use crate::search_index::SearchIndexPathRow;
@@ -25,7 +30,8 @@ pub(super) struct SearchIndexSerializationTables {
     trie_bytes: Vec<u8>,
     bracketed_token_trie_bytes: Vec<u8>,
     path_nodes: Vec<SearchIndexNodeRecord>,
-    terminals: Vec<(u32, bool)>,
+    terminals: Vec<SearchIndexTerminalRecord>,
+    frn_entries: Vec<(u64, u32)>,
 }
 
 impl SearchIndexSerializationTables {
@@ -46,7 +52,8 @@ impl SearchIndexSerializationTables {
             BTreeMap::<[u8; SEARCH_INDEX_TRIGRAM_LEN], Vec<u32>>::new();
         let mut bracketed_token_postings_map = BTreeMap::<String, Vec<u32>>::new();
         let mut path_nodes = Vec::<SearchIndexNodeRecord>::new();
-        let mut terminals = Vec::<(u32, bool)>::with_capacity(rows.len());
+        let mut terminals = Vec::<SearchIndexTerminalRecord>::with_capacity(rows.len());
+        let mut frn_entries = Vec::<(u64, u32)>::new();
 
         for (row_number, row) in rows.iter().enumerate() {
             if row_number.is_multiple_of(256)
@@ -129,8 +136,19 @@ impl SearchIndexSerializationTables {
                 );
             }
 
-            terminals.push((parent_node_index, row.has_deleted_entries));
+            if let Some(frn) = row.frn {
+                frn_entries.push((frn, row_index));
+            }
+            terminals.push(SearchIndexTerminalRecord {
+                terminal_node_index: parent_node_index,
+                has_deleted_entries: row.has_deleted_entries,
+                frn: row.frn,
+                modified_unix_ms: row.modified_unix_ms,
+                size_bytes: row.size_bytes,
+            });
         }
+
+        frn_entries.sort_unstable();
 
         for row_ids in extension_postings_by_suffix.values_mut() {
             row_ids.sort_unstable();
@@ -164,6 +182,7 @@ impl SearchIndexSerializationTables {
             bracketed_token_trie_bytes,
             path_nodes,
             terminals,
+            frn_entries,
         })
     }
 
@@ -236,6 +255,7 @@ impl SearchIndexSerializationTables {
             bracketed_token_trie_bytes,
             path_nodes,
             terminals,
+            frn_entries,
         } = self;
 
         let segment_count: u32 = segment_entries.len().try_into().wrap_err_with(|| {
@@ -331,10 +351,14 @@ impl SearchIndexSerializationTables {
             .sum::<usize>()
             .try_into()
             .wrap_err("Too many bracketed-token posting row ids to encode")?;
+        let frn_entry_count: u32 = frn_entries
+            .len()
+            .try_into()
+            .wrap_err_with(|| format!("Too many FRN entries to encode ({})", frn_entries.len()))?;
 
         header.state_len = u64::try_from(state_bytes.len())?;
         let capacity = row_count
-            .checked_mul(16)
+            .checked_mul(48)
             .and_then(|length| length.checked_add(SEARCH_INDEX_HEADER_LEN))
             .and_then(|length| length.checked_add(state_bytes.len()))
             .ok_or_else(|| eyre::eyre!("Search index allocation length overflow"))?;
@@ -354,6 +378,7 @@ impl SearchIndexSerializationTables {
         bytes.extend_from_slice(&extension_posting_row_id_count.to_le_bytes());
         bytes.extend_from_slice(&trigram_posting_segment_id_count.to_le_bytes());
         bytes.extend_from_slice(&bracketed_token_posting_row_id_count.to_le_bytes());
+        bytes.extend_from_slice(&frn_entry_count.to_le_bytes());
         bytes.extend_from_slice(&trie_bytes);
         bytes.extend_from_slice(&bracketed_token_trie_bytes);
 
@@ -427,6 +452,12 @@ impl SearchIndexSerializationTables {
                 "bracketed token",
             )
         })?;
+        info_span!("serialize_search_index_frn_index", count = frn_entry_count).in_scope(|| {
+            for &(frn, row_index) in &frn_entries {
+                bytes.extend_from_slice(&frn.to_le_bytes());
+                bytes.extend_from_slice(&row_index.to_le_bytes());
+            }
+        });
 
         Ok(bytes)
     }
@@ -496,10 +527,23 @@ impl SearchIndexSerializationTables {
         }
     }
 
-    fn serialize_terminals(bytes: &mut Vec<u8>, terminals: &[(u32, bool)]) {
-        for &(terminal_node_index, has_deleted_entries) in terminals {
-            bytes.extend_from_slice(&terminal_node_index.to_le_bytes());
-            bytes.extend_from_slice(&[u8::from(has_deleted_entries)]);
+    fn serialize_terminals(bytes: &mut Vec<u8>, terminals: &[SearchIndexTerminalRecord]) {
+        for terminal in terminals {
+            let mut flags = u8::from(terminal.has_deleted_entries) * TERMINAL_FLAG_DELETED;
+            if terminal.frn.is_some() {
+                flags |= TERMINAL_FLAG_HAS_FRN;
+            }
+            if terminal.modified_unix_ms.is_some() {
+                flags |= TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS;
+            }
+            if terminal.size_bytes.is_some() {
+                flags |= TERMINAL_FLAG_HAS_SIZE_BYTES;
+            }
+            bytes.extend_from_slice(&terminal.terminal_node_index.to_le_bytes());
+            bytes.push(flags);
+            bytes.extend_from_slice(&terminal.frn.unwrap_or(0).to_le_bytes());
+            bytes.extend_from_slice(&terminal.modified_unix_ms.unwrap_or(0).to_le_bytes());
+            bytes.extend_from_slice(&terminal.size_bytes.unwrap_or(0).to_le_bytes());
         }
     }
 

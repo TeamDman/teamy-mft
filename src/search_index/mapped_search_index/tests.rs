@@ -24,10 +24,16 @@ fn replacing_index_preserves_readers_of_previous_mapping() -> eyre::Result<()> {
     let old_rows = vec![SearchIndexPathRow {
         path: String::from("C:\\before.txt").into(),
         has_deleted_entries: false,
+        frn: None,
+        modified_unix_ms: None,
+        size_bytes: None,
     }];
     let new_rows = vec![SearchIndexPathRow {
         path: String::from("C:\\after.txt").into(),
         has_deleted_entries: false,
+        frn: None,
+        modified_unix_ms: None,
+        size_bytes: None,
     }];
     SearchIndexBytesMut::from_rows(header, &old_rows)?.write_to_path(&path)?;
     let previous = MappedSearchIndex::open(&path)?;
@@ -53,6 +59,8 @@ fn matching_overlay_validates_identity_and_keeps_cursor_only_state() -> eyre::Re
                 5,
                 IndexedFileRecord {
                     is_directory: true,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: vec![],
                 },
             )]),
@@ -61,6 +69,9 @@ fn matching_overlay_validates_identity_and_keeps_cursor_only_state() -> eyre::Re
     let rows = vec![SearchIndexPathRow {
         path: String::from("C:\\file.txt").into(),
         has_deleted_entries: false,
+        frn: None,
+        modified_unix_ms: None,
+        size_bytes: None,
     }];
     SearchIndexBytesMut::from_rows(
         SearchIndexHeader::new(DriveLetter::C, Information::new::<byte>(0), 1),
@@ -118,10 +129,16 @@ fn row_views_reads_paths_without_materializing_all_rows() -> eyre::Result<()> {
         SearchIndexPathRow {
             path: String::from("C:\\alpha.txt").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: String::from("C:\\beta.LOG").into(),
             has_deleted_entries: true,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
     ];
 
@@ -200,5 +217,90 @@ fn opening_legacy_v1_indexes_prompts_a_sync_rebuild() -> eyre::Result<()> {
     assert!(message.contains("--drive-letter-pattern C"));
     assert!(message.contains("--if-exists overwrite"));
 
+    Ok(())
+}
+
+#[test]
+fn lookup_frn_and_subtree_max_modified_on_mapped_index() -> eyre::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let index_path = temp_dir.path().join("C.mft_search_index");
+    let shared_frn = (3_u64 << 48) | 0x0042;
+    let rows = vec![
+        SearchIndexPathRow {
+            path: String::from(r"C:\target\repo\src\lib.rs").into(),
+            has_deleted_entries: false,
+            frn: Some(shared_frn),
+            modified_unix_ms: Some(1_700_000_500_000),
+            size_bytes: Some(256),
+        },
+        SearchIndexPathRow {
+            path: String::from(r"C:\target\repo\src\hardlink.rs").into(),
+            has_deleted_entries: false,
+            frn: Some(shared_frn),
+            modified_unix_ms: Some(1_700_000_500_000),
+            size_bytes: Some(256),
+        },
+        SearchIndexPathRow {
+            path: String::from(r"C:\target\repo\.git\index").into(),
+            has_deleted_entries: false,
+            frn: Some(100),
+            modified_unix_ms: Some(1_900_000_000_000),
+            size_bytes: Some(4096),
+        },
+        SearchIndexPathRow {
+            path: String::from(r"C:\target\repo\target\debug\app.exe").into(),
+            has_deleted_entries: false,
+            frn: Some(101),
+            modified_unix_ms: Some(1_950_000_000_000),
+            size_bytes: Some(1_000_000),
+        },
+        SearchIndexPathRow {
+            path: String::from(r"C:\target\repo\deleted_new.rs").into(),
+            has_deleted_entries: true,
+            frn: Some(102),
+            modified_unix_ms: Some(2_000_000_000_000),
+            size_bytes: Some(10),
+        },
+        SearchIndexPathRow {
+            path: String::from(r"C:\target\repo2\newer.rs").into(),
+            has_deleted_entries: false,
+            frn: Some(103),
+            modified_unix_ms: Some(2_100_000_000_000),
+            size_bytes: Some(20),
+        },
+    ];
+    SearchIndexBytesMut::from_rows(
+        SearchIndexHeader::new(
+            DriveLetter::C,
+            Information::new::<byte>(1024),
+            u64::try_from(rows.len())?,
+        ),
+        &rows,
+    )?
+    .write_to_path(&index_path)?;
+
+    let mapped = MappedSearchIndex::open(&index_path)?;
+    let frn_hits = mapped.lookup_frn(shared_frn)?;
+    assert_eq!(frn_hits.len(), 2);
+    assert_eq!(frn_hits[0].path.as_str(), r"C:\target\repo\src\lib.rs");
+    assert_eq!(frn_hits[1].path.as_str(), r"C:\target\repo\src\hardlink.rs");
+    assert_eq!(frn_hits[0].size_bytes, Some(256));
+    assert_eq!(mapped.lookup_frn(999_999)?, Vec::new());
+
+    // Prefix itself contains "target", which must NOT exclude descendants under C:\target\repo,
+    // while relative `.git` and `target` segments, deleted files, and sibling `repo2` ARE excluded.
+    assert_eq!(
+        mapped.subtree_max_modified_unix_ms(r"C:\target\repo", &[".git", "target"])?,
+        Some(1_700_000_500_000)
+    );
+    // Without exclusions, `target\debug\app.exe` wins (still ignoring deleted & sibling repo2).
+    assert_eq!(
+        mapped.subtree_max_modified_unix_ms(r"C:\target\repo", &[])?,
+        Some(1_950_000_000_000)
+    );
+    assert_eq!(
+        mapped.subtree_max_modified_unix_ms(r"C:\nonexistent", &[".git"])?,
+        None
+    );
     Ok(())
 }

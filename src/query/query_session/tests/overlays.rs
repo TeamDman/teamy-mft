@@ -10,6 +10,9 @@ fn published_session_overlay_rows_override_cached_base_rows() -> eyre::Result<()
             &[SearchIndexPathRow {
                 path: String::from(r"C:\Repos\app\Cargo.toml").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             }],
         )?;
         write_overlay_drive_index(
@@ -18,6 +21,9 @@ fn published_session_overlay_rows_override_cached_base_rows() -> eyre::Result<()
             &[SearchIndexPathRow {
                 path: String::from(r"C:\Repos\app\Cargo.toml").into(),
                 has_deleted_entries: true,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             }],
         )?;
 
@@ -54,6 +60,9 @@ fn cached_overlay_state_wins_before_deleted_visibility() -> eyre::Result<()> {
                 &[SearchIndexPathRow {
                     path: r"C:\cache\CACHEDIR.TAG".into(),
                     has_deleted_entries: !overlay_deleted,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 }],
             )?;
             write_overlay_drive_index(
@@ -62,6 +71,9 @@ fn cached_overlay_state_wins_before_deleted_visibility() -> eyre::Result<()> {
                 &[SearchIndexPathRow {
                     path: r"C:\cache\CACHEDIR.TAG".into(),
                     has_deleted_entries: overlay_deleted,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 }],
             )?;
             let cache = super::CachedPublishedDriveQuery::load(
@@ -111,10 +123,14 @@ fn published_queries_ignore_unrelated_overlay_generations() -> eyre::Result<()> 
             let paths = DriveArtifactInfo::new(temp_dir.path(), DriveLetter::C);
             let root = IndexedFileRecord {
                 is_directory: true,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: Vec::new(),
             };
             let file = IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn: 5,
                     name: "CACHEDIR.TAG".into(),
@@ -126,6 +142,9 @@ fn published_queries_ignore_unrelated_overlay_generations() -> eyre::Result<()> 
                 &[SearchIndexPathRow {
                     path: r"C:\CACHEDIR.TAG".into(),
                     has_deleted_entries: false,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 }],
             )?;
             if base_has_state {
@@ -145,6 +164,9 @@ fn published_queries_ignore_unrelated_overlay_generations() -> eyre::Result<()> 
                 &[SearchIndexPathRow {
                     path: r"C:\CACHEDIR.TAG".into(),
                     has_deleted_entries: true,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 }],
             )?;
             if let Some(base_generation) = overlay_generation {

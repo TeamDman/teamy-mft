@@ -13,4 +13,5 @@ pub(super) struct SearchIndexLayoutCounts {
     pub(super) extension_posting_row_ids: usize,
     pub(super) trigram_posting_segment_ids: usize,
     pub(super) bracketed_token_posting_row_ids: usize,
+    pub(super) frn_entries: usize,
 }

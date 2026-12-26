@@ -37,4 +37,6 @@ pub struct CachedSearchIndexLayout {
     pub(super) bracketed_token_posting_range_offset: usize,
     pub(super) bracketed_token_posting_row_id_offset: usize,
     pub(super) bracketed_token_posting_row_id_count: usize,
+    pub(super) frn_index_offset: usize,
+    pub(super) frn_entry_count: usize,
 }

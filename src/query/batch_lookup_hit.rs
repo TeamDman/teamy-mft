@@ -11,6 +11,12 @@ pub struct BatchLookupHit {
     pub path: Pathlike,
     /// Whether this path currently has deleted MFT entries.
     pub has_deleted_entries: bool,
+    /// Full NTFS file reference number (48-bit record number + 16-bit sequence), if known.
+    pub frn: Option<u64>,
+    /// Logical byte size for files (`None` for directories or when unknown).
+    pub size_bytes: Option<u64>,
+    /// Last data-modification time in Unix milliseconds, if known.
+    pub modified_unix_ms: Option<i64>,
 }
 
 // SAFETY: `BatchLookupHit` owns all of its fields and does not expose borrowed

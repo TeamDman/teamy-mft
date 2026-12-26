@@ -2,6 +2,10 @@ use super::ParsedSearchIndex;
 use super::SEARCH_INDEX_TERMINAL_LEN;
 use super::SearchIndexBytes;
 use super::SearchIndexPathRowView;
+use super::TERMINAL_FLAG_DELETED;
+use super::TERMINAL_FLAG_HAS_FRN;
+use super::TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS;
+use super::TERMINAL_FLAG_HAS_SIZE_BYTES;
 
 /// Iterate terminal paths without materializing the entire index.
 #[derive(Debug, Clone)]
@@ -31,15 +35,25 @@ impl<'a> Iterator for SearchIndexRowIter<'a> {
             )));
         }
 
-        let terminal_node_index =
-            SearchIndexBytes::read_u32_at(self.parsed.bytes, self.next_terminal_offset);
-        let has_deleted_entries = self.parsed.bytes[self.next_terminal_offset + 4] != 0;
+        let offset = self.next_terminal_offset;
+        let terminal_node_index = SearchIndexBytes::read_u32_at(self.parsed.bytes, offset);
+        let flags = self.parsed.bytes[offset + 4];
+        let has_deleted_entries = flags & TERMINAL_FLAG_DELETED != 0;
+        let frn = (flags & TERMINAL_FLAG_HAS_FRN != 0)
+            .then(|| SearchIndexBytes::read_u64_at(self.parsed.bytes, offset + 5));
+        let modified_unix_ms = (flags & TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS != 0)
+            .then(|| SearchIndexBytes::read_i64_at(self.parsed.bytes, offset + 13));
+        let size_bytes = (flags & TERMINAL_FLAG_HAS_SIZE_BYTES != 0)
+            .then(|| SearchIndexBytes::read_u64_at(self.parsed.bytes, offset + 21));
         self.next_terminal_offset += SEARCH_INDEX_TERMINAL_LEN;
 
         Some(Ok(SearchIndexPathRowView {
             parsed: self.parsed.clone(),
             terminal_node_index,
             has_deleted_entries,
+            frn,
+            modified_unix_ms,
+            size_bytes,
         }))
     }
 }

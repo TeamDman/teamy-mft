@@ -1,4 +1,5 @@
 use super::NO_PARENT_NODE;
+use super::SEARCH_INDEX_FRN_ENTRY_LEN;
 use super::SEARCH_INDEX_NODE_LEN;
 use super::SEARCH_INDEX_POSTING_RANGE_LEN;
 use super::SEARCH_INDEX_POSTING_ROW_LEN;
@@ -6,6 +7,10 @@ use super::SEARCH_INDEX_TERMINAL_LEN;
 use super::SearchIndexBodyPrefix;
 use super::SearchIndexBytes;
 use super::SearchIndexLayoutCounts;
+use super::TERMINAL_FLAG_HAS_FRN;
+use super::TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS;
+use super::TERMINAL_FLAG_HAS_SIZE_BYTES;
+use super::TERMINAL_FLAGS_MASK;
 use eyre::ContextCompat;
 use eyre::bail;
 use tracing::info_span;
@@ -25,10 +30,15 @@ pub(super) struct SearchIndexLayout {
     pub(super) trigram_posting_segment_id: usize,
     pub(super) bracketed_token_posting_range: usize,
     pub(super) bracketed_token_posting_row_id: usize,
+    pub(super) frn_index: usize,
     pub(super) end: usize,
 }
 
 impl SearchIndexLayout {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checked binary table offset calculation keeps all section lengths and offsets in one sequential layout block"
+    )]
     pub(super) fn from_counts(
         cursor: usize,
         counts: SearchIndexLayoutCounts,
@@ -81,6 +91,10 @@ impl SearchIndexLayout {
             .bracketed_token_posting_row_ids
             .checked_mul(SEARCH_INDEX_POSTING_ROW_LEN)
             .wrap_err("Search index bracketed-token posting row-id table length overflow")?;
+        let frn_index_bytes_len = counts
+            .frn_entries
+            .checked_mul(SEARCH_INDEX_FRN_ENTRY_LEN)
+            .wrap_err("Search index FRN lookup table length overflow")?;
 
         let path_node = cursor;
         let terminal = path_node
@@ -116,8 +130,11 @@ impl SearchIndexLayout {
         let bracketed_token_posting_row_id = bracketed_token_posting_range
             .checked_add(bracketed_token_posting_range_bytes_len)
             .wrap_err("Search index bracketed-token posting row-id offset overflow")?;
-        let end = bracketed_token_posting_row_id
+        let frn_index = bracketed_token_posting_row_id
             .checked_add(bracketed_token_posting_row_id_bytes_len)
+            .wrap_err("Search index FRN lookup offset overflow")?;
+        let end = frn_index
+            .checked_add(frn_index_bytes_len)
             .wrap_err("Search index end offset overflow")?;
 
         Ok(Self {
@@ -133,6 +150,7 @@ impl SearchIndexLayout {
             trigram_posting_segment_id,
             bracketed_token_posting_range,
             bracketed_token_posting_row_id,
+            frn_index,
             end,
         })
     }
@@ -222,6 +240,16 @@ impl SearchIndexLayout {
             )?;
             Ok::<(), eyre::Report>(())
         })?;
+        info_span!("validate_search_index_frn_index").in_scope(|| {
+            Self::validate_frn_index(
+                bytes,
+                self.frn_index,
+                body_prefix.frn_entry_count,
+                self.terminal,
+                terminal_count,
+            )?;
+            Ok::<(), eyre::Report>(())
+        })?;
 
         Ok(())
     }
@@ -274,8 +302,84 @@ impl SearchIndexLayout {
                     terminal_node_index
                 );
             }
+            let flags = bytes[terminal_row_offset + 4];
+            if flags & !TERMINAL_FLAGS_MASK != 0 {
+                bail!(
+                    "Corrupt search index: terminal row {} has invalid metadata flags {flags:#x}",
+                    row_index
+                );
+            }
+            if flags & TERMINAL_FLAG_HAS_FRN == 0
+                && SearchIndexBytes::read_u64_at(bytes, terminal_row_offset + 5) != 0
+            {
+                bail!(
+                    "Corrupt search index: terminal row {} has non-zero absent FRN payload",
+                    row_index
+                );
+            }
+            if flags & TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS == 0
+                && SearchIndexBytes::read_i64_at(bytes, terminal_row_offset + 13) != 0
+            {
+                bail!(
+                    "Corrupt search index: terminal row {} has non-zero absent modified timestamp payload",
+                    row_index
+                );
+            }
+            if flags & TERMINAL_FLAG_HAS_SIZE_BYTES == 0
+                && SearchIndexBytes::read_u64_at(bytes, terminal_row_offset + 21) != 0
+            {
+                bail!(
+                    "Corrupt search index: terminal row {} has non-zero absent size payload",
+                    row_index
+                );
+            }
         }
 
+        Ok(())
+    }
+
+    fn validate_frn_index(
+        bytes: &[u8],
+        frn_index_offset: usize,
+        frn_entry_count: usize,
+        terminal_offset: usize,
+        terminal_count: usize,
+    ) -> eyre::Result<()> {
+        let mut previous: Option<(u64, u32)> = None;
+        for entry_index in 0..frn_entry_count {
+            let entry_offset = frn_index_offset + entry_index * SEARCH_INDEX_FRN_ENTRY_LEN;
+            let frn = SearchIndexBytes::read_u64_at(bytes, entry_offset);
+            let row_index = SearchIndexBytes::read_u32_at(bytes, entry_offset + 8);
+            if row_index as usize >= terminal_count {
+                bail!(
+                    "Corrupt search index: FRN entry {} references missing terminal row {}",
+                    entry_index,
+                    row_index
+                );
+            }
+            if let Some(prev) = previous
+                && (frn, row_index) <= prev
+            {
+                bail!(
+                    "Corrupt search index: FRN lookup table is not strictly ascending ({prev:?} followed by ({frn}, {row_index}))"
+                );
+            }
+            let terminal_row_offset =
+                terminal_offset + row_index as usize * SEARCH_INDEX_TERMINAL_LEN;
+            let flags = bytes[terminal_row_offset + 4];
+            let row_frn = (flags & TERMINAL_FLAG_HAS_FRN != 0)
+                .then(|| SearchIndexBytes::read_u64_at(bytes, terminal_row_offset + 5));
+            if row_frn != Some(frn) {
+                bail!(
+                    "Corrupt search index: FRN entry {} maps FRN {} to row {} whose stored FRN is {:?}",
+                    entry_index,
+                    frn,
+                    row_index,
+                    row_frn
+                );
+            }
+            previous = Some((frn, row_index));
+        }
         Ok(())
     }
 

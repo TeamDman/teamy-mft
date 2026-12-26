@@ -98,6 +98,9 @@ mod tests {
             path: Pathlike::from(String::from(r"C:\music\track.flac")),
             has_deleted_entries,
             is_filtered: false,
+            frn: None,
+            size_bytes: None,
+            modified_unix_ms: None,
         }
     }
 

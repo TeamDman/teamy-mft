@@ -8,6 +8,7 @@ use arbitrary::Arbitrary;
 use eyre::ensure;
 use facet::Facet;
 use figue::{self as args};
+use std::borrow::Cow;
 use std::io::BufRead;
 use std::io::IsTerminal;
 use std::io::Write;
@@ -29,7 +30,7 @@ pub struct QueryBatchArgs {
     /// Read additional newline-delimited needles from stdin (empty lines are skipped).
     #[facet(args::named, default)]
     pub from_stdin: bool,
-    /// Matching strategy: `bracketed-token` (default), `exact-segment`, or `substring`.
+    /// Matching strategy: `bracketed-token` (default), `exact-segment`, `substring`, or `frn`.
     #[facet(args::named, default)]
     pub mode: BatchLookupMode,
     /// Require exact case matching against original NTFS display names.
@@ -50,7 +51,7 @@ pub struct QueryBatchArgs {
     /// Show only paths that contain one or more deleted MFT entries.
     #[facet(args::named, default)]
     pub only_deleted: bool,
-    /// Output format (`auto`, `ndjson`, or `text`).
+    /// Output format (`auto`, `ndjson`, `json`, `csv`, or `text`).
     #[facet(args::named, default)]
     pub output_format: QueryBatchOutputFormat,
     /// Bypass the machine daemon and read published indexes directly.
@@ -85,22 +86,105 @@ impl QueryBatchArgs {
         let stdout = std::io::stdout();
         let stdout_is_terminal = stdout.is_terminal();
         let mut stdout_lock = stdout.lock();
-        let use_ndjson = match self.output_format {
-            QueryBatchOutputFormat::Auto => !stdout_is_terminal,
-            QueryBatchOutputFormat::Ndjson => true,
-            QueryBatchOutputFormat::Text => false,
-        };
-        let mut writer = CancellableWriter::new(&mut stdout_lock, cancellation_scope);
-        runtime.visit_batch_hits(request, cancellation_scope, |hit: BatchLookupHit| {
-            cancellation_scope.bail_if_cancelled()?;
-            if use_ndjson {
-                let encoded = facet_json::to_string(&hit)?;
-                writeln!(&mut writer, "{encoded}")?;
-            } else {
-                writeln!(&mut writer, "{}\t{}", hit.needle_index, hit.path)?;
+        self.write_hits_with_visitor(
+            &mut stdout_lock,
+            stdout_is_terminal,
+            cancellation_scope,
+            |cancel, visit| runtime.visit_batch_hits(request, cancel, visit),
+        )
+    }
+
+    pub(crate) fn write_hits_with_visitor<W>(
+        &self,
+        writer: &mut W,
+        stdout_is_terminal: bool,
+        cancellation_scope: &CancellationScope,
+        visit_hits: impl FnOnce(
+            &CancellationScope,
+            &mut dyn FnMut(BatchLookupHit) -> eyre::Result<ControlFlow<(), ()>>,
+        ) -> eyre::Result<()>,
+    ) -> eyre::Result<()>
+    where
+        W: Write + ?Sized,
+    {
+        let format = match self.output_format {
+            QueryBatchOutputFormat::Auto => {
+                if stdout_is_terminal {
+                    QueryBatchOutputFormat::Text
+                } else {
+                    QueryBatchOutputFormat::Ndjson
+                }
             }
-            Ok(ControlFlow::Continue(()))
-        })?;
+            explicit => explicit,
+        };
+        let mut writer = CancellableWriter::new(writer, cancellation_scope);
+        match format {
+            QueryBatchOutputFormat::Auto => unreachable!("Auto resolved above"),
+            QueryBatchOutputFormat::Ndjson => {
+                let mut emit = |hit: BatchLookupHit| {
+                    cancellation_scope.bail_if_cancelled()?;
+                    let encoded = facet_json::to_string(&hit)?;
+                    writeln!(&mut writer, "{encoded}")?;
+                    Ok(ControlFlow::Continue(()))
+                };
+                visit_hits(cancellation_scope, &mut emit)?;
+            }
+            QueryBatchOutputFormat::Json => {
+                write!(&mut writer, "[")?;
+                let mut written = 0_usize;
+                let mut emit = |hit: BatchLookupHit| {
+                    cancellation_scope.bail_if_cancelled()?;
+                    if written > 0 {
+                        write!(&mut writer, ",")?;
+                    }
+                    let encoded = facet_json::to_string(&hit)?;
+                    write!(&mut writer, "{encoded}")?;
+                    written += 1;
+                    Ok(ControlFlow::Continue(()))
+                };
+                visit_hits(cancellation_scope, &mut emit)?;
+                writeln!(&mut writer, "]")?;
+            }
+            QueryBatchOutputFormat::Csv => {
+                writeln!(
+                    &mut writer,
+                    "needle_index,path,has_deleted_entries,frn,size_bytes,modified_unix_ms"
+                )?;
+                let mut emit = |hit: BatchLookupHit| {
+                    cancellation_scope.bail_if_cancelled()?;
+                    let raw_path = hit.path.as_str();
+                    let csv_path: Cow<'_, str> = if raw_path.contains([',', '"', '\n', '\r']) {
+                        Cow::Owned(format!("\"{}\"", raw_path.replace('"', "\"\"")))
+                    } else {
+                        Cow::Borrowed(raw_path)
+                    };
+                    let frn: Cow<'_, str> = hit
+                        .frn
+                        .map_or(Cow::Borrowed(""), |value| Cow::Owned(value.to_string()));
+                    let size_bytes: Cow<'_, str> = hit
+                        .size_bytes
+                        .map_or(Cow::Borrowed(""), |value| Cow::Owned(value.to_string()));
+                    let modified_unix_ms: Cow<'_, str> = hit
+                        .modified_unix_ms
+                        .map_or(Cow::Borrowed(""), |value| Cow::Owned(value.to_string()));
+                    writeln!(
+                        &mut writer,
+                        "{},{csv_path},{},{frn},{size_bytes},{modified_unix_ms}",
+                        hit.needle_index, hit.has_deleted_entries
+                    )?;
+                    Ok(ControlFlow::Continue(()))
+                };
+                visit_hits(cancellation_scope, &mut emit)?;
+            }
+            QueryBatchOutputFormat::Text => {
+                let mut emit = |hit: BatchLookupHit| {
+                    cancellation_scope.bail_if_cancelled()?;
+                    writeln!(&mut writer, "{}\t{}", hit.needle_index, hit.path)?;
+                    Ok(ControlFlow::Continue(()))
+                };
+                visit_hits(cancellation_scope, &mut emit)?;
+            }
+        }
         writer.flush()?;
         Ok(())
     }
@@ -182,5 +266,99 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn query_batch_output_formats_expose_metadata_and_preserve_text() -> eyre::Result<()> {
+        use super::QueryBatchOutputFormat;
+        use crate::cancellation::CancellationToken;
+        use crate::query::BatchLookupHit;
+
+        let hits = vec![
+            BatchLookupHit {
+                needle_index: 0,
+                path: String::from(r"C:\media\clip,1.mp4").into(),
+                has_deleted_entries: false,
+                frn: Some(77),
+                size_bytes: Some(2048),
+                modified_unix_ms: Some(1_735_000_000_500),
+            },
+            BatchLookupHit {
+                needle_index: 1,
+                path: String::from(r"C:\media\dir").into(),
+                has_deleted_entries: true,
+                frn: None,
+                size_bytes: None,
+                modified_unix_ms: None,
+            },
+        ];
+
+        CancellationToken::new().with_scope(|scope| {
+            let mut text_out = Vec::new();
+            QueryBatchArgs {
+                output_format: QueryBatchOutputFormat::Text,
+                ..Default::default()
+            }
+            .write_hits_with_visitor(
+                &mut text_out,
+                true,
+                &scope,
+                |_cancel, visit| {
+                    for hit in &hits {
+                        let _ = visit(hit.clone())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert_eq!(
+                String::from_utf8(text_out)?,
+                "0\tC:\\media\\clip,1.mp4\n1\tC:\\media\\dir\n"
+            );
+
+            let mut json_out = Vec::new();
+            QueryBatchArgs {
+                output_format: QueryBatchOutputFormat::Json,
+                ..Default::default()
+            }
+            .write_hits_with_visitor(
+                &mut json_out,
+                false,
+                &scope,
+                |_cancel, visit| {
+                    for hit in &hits {
+                        let _ = visit(hit.clone())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            let decoded: Vec<BatchLookupHit> = facet_json::from_slice(&json_out)?;
+            assert_eq!(decoded, hits);
+
+            let mut csv_out = Vec::new();
+            QueryBatchArgs {
+                output_format: QueryBatchOutputFormat::Csv,
+                ..Default::default()
+            }
+            .write_hits_with_visitor(
+                &mut csv_out,
+                false,
+                &scope,
+                |_cancel, visit| {
+                    for hit in &hits {
+                        let _ = visit(hit.clone())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert_eq!(
+                String::from_utf8(csv_out)?,
+                concat!(
+                    "needle_index,path,has_deleted_entries,frn,size_bytes,modified_unix_ms\n",
+                    "0,\"C:\\media\\clip,1.mp4\",false,77,2048,1735000000500\n",
+                    "1,C:\\media\\dir,true,,,\n",
+                )
+            );
+            Ok(())
+        })
     }
 }

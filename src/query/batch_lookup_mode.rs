@@ -15,4 +15,6 @@ pub enum BatchLookupMode {
     ExactSegment,
     /// Match arbitrary substrings across path segments using a single parallel Aho-Corasick scan.
     Substring,
+    /// Match 64-bit NTFS file reference numbers (decimal or `0x`-prefixed hex) in O(log N) per needle.
+    Frn,
 }

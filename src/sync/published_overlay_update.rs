@@ -216,6 +216,8 @@ impl PublishedOverlayUpdate {
             pending.extend(record.links.iter().map(|link| link.parent_frn));
             if previous.is_some_and(|previous| {
                 previous.is_directory == record.is_directory
+                    && previous.modified_unix_ms == record.modified_unix_ms
+                    && previous.size_bytes == record.size_bytes
                     && record
                         .links
                         .iter()
@@ -251,13 +253,8 @@ impl PublishedOverlayUpdate {
             );
         }
         for path in changed_paths {
-            self.rows_by_path.insert(
-                path.clone(),
-                SearchIndexPathRow {
-                    has_deleted_entries: graph.path_state(&path) != Some(true),
-                    path,
-                },
-            );
+            let row = graph.path_row(&path);
+            self.rows_by_path.insert(path, row);
         }
         Ok(())
     }

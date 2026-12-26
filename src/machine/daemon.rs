@@ -2629,6 +2629,9 @@ mod tests {
                 &[SearchIndexPathRow {
                     path: String::from(r"C:\music\track.flac").into(),
                     has_deleted_entries: false,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 }],
             )?
             .write_to_path(&paths.base_index_path)?;
@@ -2662,6 +2665,9 @@ mod tests {
                 &[SearchIndexPathRow {
                     path: String::from(r"C:\cache\CACHEDIR.TAG").into(),
                     has_deleted_entries: false,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 }],
             )?
             .write_to_path(&paths.base_index_path)?;
@@ -2795,6 +2801,9 @@ mod tests {
                 &[SearchIndexPathRow {
                     path: String::from(r"C:\music\track.flac").into(),
                     has_deleted_entries: false,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 }],
             )?
             .write_to_path(&paths.base_index_path)?;
@@ -2854,11 +2863,17 @@ mod tests {
                         SearchIndexPathRow {
                             path: String::from(r"C:\Archive\Clip [yt_dQw4w9WgXcQ].mkv").into(),
                             has_deleted_entries: false,
+                            frn: Some((1_u64 << 48) | 0x0065),
+                            modified_unix_ms: Some(1_735_000_000_000),
+                            size_bytes: Some(4096),
                         },
                         SearchIndexPathRow {
                             path: String::from(r"C:\Archive\Post [x_1893204912345678901].json")
                                 .into(),
                             has_deleted_entries: false,
+                            frn: Some((1_u64 << 48) | 0x0066),
+                            modified_unix_ms: Some(1_735_000_001_000),
+                            size_bytes: Some(512),
                         },
                     ],
                 )?

@@ -57,6 +57,8 @@ fn base_graph() -> IndexedDriveGraph {
         5,
         IndexedFileRecord {
             is_directory: true,
+            modified_unix_ms: None,
+            size_bytes: None,
             links: Vec::new(),
         },
     );
@@ -64,6 +66,8 @@ fn base_graph() -> IndexedDriveGraph {
         10,
         IndexedFileRecord {
             is_directory: false,
+            modified_unix_ms: None,
+            size_bytes: None,
             links: vec![IndexedFileLink {
                 parent_frn: 5,
                 name: String::from("alpha.txt"),
@@ -88,6 +92,9 @@ fn state_from_graph(
             rows.extend(rule_file_paths.iter().map(|path| SearchIndexPathRow {
                 path: path.display().to_string().into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             }));
             SearchIndexBytesMut::from_rows(
                 SearchIndexHeader::new(
@@ -152,6 +159,8 @@ fn graph_from_file_paths(paths: &[&Path]) -> IndexedDriveGraph {
         5,
         IndexedFileRecord {
             is_directory: true,
+            modified_unix_ms: None,
+            size_bytes: None,
             links: Vec::new(),
         },
     );
@@ -182,6 +191,8 @@ fn graph_from_file_paths(paths: &[&Path]) -> IndexedDriveGraph {
                 frn,
                 IndexedFileRecord {
                     is_directory: true,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: vec![IndexedFileLink {
                         parent_frn,
                         name: directory_name.clone(),
@@ -203,6 +214,8 @@ fn graph_from_file_paths(paths: &[&Path]) -> IndexedDriveGraph {
             frn,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn,
                     name: components
@@ -233,6 +246,7 @@ fn event(
         usn,
         reason,
         file_attributes: if directory { 0x10 } else { 0 },
+        timestamp_unix_ms: None,
         name: name.into(),
     }
 }

@@ -32,6 +32,8 @@ fn write_base(paths: &DriveArtifactInfo, generation: Uuid) -> eyre::Result<()> {
                 5,
                 IndexedFileRecord {
                     is_directory: true,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: vec![],
                 },
             )]),
@@ -75,6 +77,9 @@ fn replacement_is_detected_even_with_equal_length_and_timestamp() -> eyre::Resul
         let row = SearchIndexPathRow {
             path: format!("C:\\{name}").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         };
         let state = IndexState::Overlay(IndexedDriveDelta {
             base_generation: generation,

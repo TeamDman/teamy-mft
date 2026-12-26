@@ -12,6 +12,7 @@ pub struct ObservedUsnEvent {
     pub reason: u32,
     pub reason_names: Vec<&'static str>,
     pub is_directory: bool,
+    pub timestamp_unix_ms: Option<i64>,
     pub name: String,
     pub projected_paths: Vec<PathBuf>,
 }

@@ -1,3 +1,4 @@
+use super::QueryOutputFormat;
 use crate::presentation::ResultListPresentation;
 use crate::query::QueryFilterRuleLine;
 use crate::query::QueryFilterRules;
@@ -11,6 +12,7 @@ use arbitrary::Arbitrary;
 use eyre::ensure;
 use facet::Facet;
 use figue::{self as args};
+use std::borrow::Cow;
 use std::io::IsTerminal;
 use std::io::Read;
 use std::io::Write;
@@ -62,6 +64,9 @@ pub struct QueryArgs {
     /// Output density mode
     #[facet(args::named, default)]
     pub density: QueryResultsOutputDensity,
+    /// Output format (`text`, `json`, `ndjson`, or `csv`). Defaults to `text` to preserve path-per-line output.
+    #[facet(args::named, default)]
+    pub output_format: QueryOutputFormat,
     /// Bypass the machine daemon and read published indexes directly
     #[facet(args::named, default)]
     pub no_daemon: bool,
@@ -113,6 +118,10 @@ impl QueryArgs {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "query output framing handles text, json, ndjson, and csv on one checked writer"
+    )]
     pub(crate) fn write_rows_with_visitor<W, VisitRows>(
         &self,
         writer: &mut W,
@@ -130,6 +139,92 @@ impl QueryArgs {
         ) -> eyre::Result<()>,
     {
         cancellation_scope.bail_if_cancelled()?;
+        let limit = self.limit.get();
+        match self.output_format {
+            QueryOutputFormat::Json => {
+                let mut cancellable = CancellableWriter::new(writer, cancellation_scope);
+                write!(&mut cancellable, "[")?;
+                let mut written = 0_usize;
+                let mut write_row = |row: QueryResultRow| {
+                    cancellation_scope.bail_if_cancelled()?;
+                    if written > 0 {
+                        write!(&mut cancellable, ",")?;
+                    }
+                    let encoded = facet_json::to_string(&row)?;
+                    write!(&mut cancellable, "{encoded}")?;
+                    written += 1;
+                    if limit.is_some_and(|limit| written >= limit) {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                };
+                visit_rows(self, cancellation_scope, &mut write_row)?;
+                writeln!(&mut cancellable, "]")?;
+                cancellable.flush()?;
+                cancellation_scope.bail_if_cancelled()?;
+                return Ok(());
+            }
+            QueryOutputFormat::Ndjson => {
+                let mut cancellable = CancellableWriter::new(writer, cancellation_scope);
+                let mut written = 0_usize;
+                let mut write_row = |row: QueryResultRow| {
+                    cancellation_scope.bail_if_cancelled()?;
+                    let encoded = facet_json::to_string(&row)?;
+                    writeln!(&mut cancellable, "{encoded}")?;
+                    written += 1;
+                    if limit.is_some_and(|limit| written >= limit) {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                };
+                visit_rows(self, cancellation_scope, &mut write_row)?;
+                cancellable.flush()?;
+                cancellation_scope.bail_if_cancelled()?;
+                return Ok(());
+            }
+            QueryOutputFormat::Csv => {
+                let mut cancellable = CancellableWriter::new(writer, cancellation_scope);
+                writeln!(
+                    &mut cancellable,
+                    "path,has_deleted_entries,is_filtered,frn,size_bytes,modified_unix_ms"
+                )?;
+                let mut written = 0_usize;
+                let mut write_row = |row: QueryResultRow| {
+                    cancellation_scope.bail_if_cancelled()?;
+                    let raw_path = row.path.as_str();
+                    let csv_path: Cow<'_, str> = if raw_path.contains([',', '"', '\n', '\r']) {
+                        Cow::Owned(format!("\"{}\"", raw_path.replace('"', "\"\"")))
+                    } else {
+                        Cow::Borrowed(raw_path)
+                    };
+                    let frn: Cow<'_, str> = row
+                        .frn
+                        .map_or(Cow::Borrowed(""), |value| Cow::Owned(value.to_string()));
+                    let size_bytes: Cow<'_, str> = row
+                        .size_bytes
+                        .map_or(Cow::Borrowed(""), |value| Cow::Owned(value.to_string()));
+                    let modified_unix_ms: Cow<'_, str> = row
+                        .modified_unix_ms
+                        .map_or(Cow::Borrowed(""), |value| Cow::Owned(value.to_string()));
+                    writeln!(
+                        &mut cancellable,
+                        "{csv_path},{},{},{frn},{size_bytes},{modified_unix_ms}",
+                        row.has_deleted_entries, row.is_filtered
+                    )?;
+                    written += 1;
+                    if limit.is_some_and(|limit| written >= limit) {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                };
+                visit_rows(self, cancellation_scope, &mut write_row)?;
+                cancellable.flush()?;
+                cancellation_scope.bail_if_cancelled()?;
+                return Ok(());
+            }
+            QueryOutputFormat::Text => {}
+        }
+
         let colorize = stdout_is_terminal
             && (self.include_deleted
                 || self.only_deleted
@@ -155,7 +250,6 @@ impl QueryArgs {
             return Ok(());
         }
 
-        let limit = self.limit.get();
         let mut results = Vec::new();
         let mut collect_row = |row: QueryResultRow| {
             cancellation_scope.bail_if_cancelled()?;
@@ -385,6 +479,9 @@ mod tests {
             path: path.to_owned().into(),
             has_deleted_entries: false,
             is_filtered: false,
+            frn: None,
+            size_bytes: None,
+            modified_unix_ms: None,
         }
     }
 
@@ -687,14 +784,23 @@ mod tests {
             SearchIndexPathRow {
                 path: String::from(r"C:\Repos\one.rs").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from(r"C:\Repos\two.rs").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from(r"C:\Repos\three.rs").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
         ];
         SearchIndexBytesMut::from_rows(
@@ -746,5 +852,133 @@ mod tests {
         assert_eq!(rendered.lines().count(), 1);
         assert!(rendered.ends_with('\n'));
         Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end CLI output format verification covers text, JSON, NDJSON, and CSV with shared fixtures"
+    )]
+    fn query_output_formats_expose_metadata_in_json_ndjson_csv_and_preserve_text()
+    -> eyre::Result<()> {
+        use super::QueryOutputFormat;
+
+        let rows = vec![
+            QueryResultRow {
+                path: String::from(r#"C:\dir\a, "quoted".txt"#).into(),
+                has_deleted_entries: false,
+                is_filtered: false,
+                frn: Some(42),
+                size_bytes: Some(1024),
+                modified_unix_ms: Some(1_735_000_000_000),
+            },
+            QueryResultRow {
+                path: String::from(r"C:\dir\folder").into(),
+                has_deleted_entries: false,
+                is_filtered: false,
+                frn: Some(43),
+                size_bytes: None,
+                modified_unix_ms: None,
+            },
+        ];
+        let presentation = ResultListPresentation {
+            available_width: 80,
+            column_gap: 2,
+        };
+        let token = CancellationToken::new();
+
+        token.with_scope(|scope| {
+            // Default text output emits plain paths only.
+            let mut text_out = Vec::new();
+            QueryArgs::default().write_rows_with_visitor(
+                &mut text_out,
+                false,
+                presentation,
+                &scope,
+                |_args, _cancel, visit| {
+                    for row in &rows {
+                        let _ = visit(row.clone())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert_eq!(
+                String::from_utf8(text_out)?,
+                "C:\\dir\\a, \"quoted\".txt\nC:\\dir\\folder\n"
+            );
+
+            // JSON array round-trips full QueryResultRow metadata.
+            let mut json_out = Vec::new();
+            QueryArgs {
+                output_format: QueryOutputFormat::Json,
+                ..Default::default()
+            }
+            .write_rows_with_visitor(
+                &mut json_out,
+                false,
+                presentation,
+                &scope,
+                |_args, _cancel, visit| {
+                    for row in &rows {
+                        let _ = visit(row.clone())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            let parsed_json: Vec<QueryResultRow> = facet_json::from_slice(&json_out)?;
+            assert_eq!(parsed_json, rows);
+
+            // NDJSON emits one JSON object per line.
+            let mut ndjson_out = Vec::new();
+            QueryArgs {
+                output_format: QueryOutputFormat::Ndjson,
+                ..Default::default()
+            }
+            .write_rows_with_visitor(
+                &mut ndjson_out,
+                false,
+                presentation,
+                &scope,
+                |_args, _cancel, visit| {
+                    for row in &rows {
+                        let _ = visit(row.clone())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            let parsed_ndjson = String::from_utf8(ndjson_out)?
+                .lines()
+                .map(facet_json::from_str::<QueryResultRow>)
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(parsed_ndjson, rows);
+
+            // CSV escapes paths and leaves absent metadata cells empty.
+            let mut csv_out = Vec::new();
+            QueryArgs {
+                output_format: QueryOutputFormat::Csv,
+                ..Default::default()
+            }
+            .write_rows_with_visitor(
+                &mut csv_out,
+                false,
+                presentation,
+                &scope,
+                |_args, _cancel, visit| {
+                    for row in &rows {
+                        let _ = visit(row.clone())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert_eq!(
+                String::from_utf8(csv_out)?,
+                concat!(
+                    "path,has_deleted_entries,is_filtered,frn,size_bytes,modified_unix_ms\n",
+                    "\"C:\\dir\\a, \"\"quoted\"\".txt\",false,false,42,1024,1735000000000\n",
+                    "C:\\dir\\folder,false,false,43,,\n",
+                )
+            );
+            Ok(())
+        })
     }
 }

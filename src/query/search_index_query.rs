@@ -184,11 +184,17 @@ fn visit_parsed_search_index_rows(
     let control_flow = {
         let _span = info_span!("visit_matched_index_rows").entered();
         visit_matching_row_indices(parsed_index, query_plan, scopes, |row_index| {
-            let (path, has_deleted_entries) = {
+            let (path, has_deleted_entries, frn, size_bytes, modified_unix_ms) = {
                 #[cfg(feature = "extended_observability_per_record")]
                 let _span = tracing::debug_span!("read_matched_index_row").entered();
                 let row = parsed_index.row_view(row_index as usize)?;
-                (row.path(), row.has_deleted_entries)
+                (
+                    row.path(),
+                    row.has_deleted_entries,
+                    row.frn,
+                    row.size_bytes,
+                    row.modified_unix_ms,
+                )
             };
 
             let should_include = {
@@ -207,6 +213,9 @@ fn visit_parsed_search_index_rows(
                     path,
                     has_deleted_entries,
                     is_filtered: false,
+                    frn,
+                    size_bytes,
+                    modified_unix_ms,
                 })
             }
         })
@@ -247,6 +256,9 @@ fn materialize_row(
         path: row.path(),
         has_deleted_entries: row.has_deleted_entries,
         is_filtered: false,
+        frn: row.frn,
+        size_bytes: row.size_bytes,
+        modified_unix_ms: row.modified_unix_ms,
     })
 }
 

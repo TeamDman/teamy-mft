@@ -269,3 +269,166 @@ fn deleted_base_marks_even_an_unreleased_extension_name_deleted() {
     assert_eq!(record.links.len(), 2);
     assert!(record.links.iter().all(|link| link.is_deleted));
 }
+
+const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+
+fn append_raw_attribute(record: &mut [u8], attr_bytes: &[u8]) {
+    assert_eq!(attr_bytes.len() % 8, 0);
+    let used_size =
+        usize::try_from(u32::from_le_bytes(record[0x18..0x1c].try_into().unwrap())).unwrap();
+    // Overwrite the 0xFFFF_FFFF end marker (which starts 8 bytes before used_size in record_bytes).
+    let offset = used_size - 8;
+    record[offset..offset + attr_bytes.len()].copy_from_slice(attr_bytes);
+    let end_offset = offset + attr_bytes.len();
+    record[end_offset..end_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    record[0x18..0x1c].copy_from_slice(&u32::try_from(end_offset + 8).unwrap().to_le_bytes());
+    let first_tail = [record[510], record[511]];
+    let second_tail = [record[1022], record[1023]];
+    record[0x32..0x34].copy_from_slice(&first_tail);
+    record[0x34..0x36].copy_from_slice(&second_tail);
+}
+
+fn make_standard_info_attr(created_filetime: u64, modified_filetime: u64) -> Vec<u8> {
+    let value_len = 48_usize;
+    let attr_len = 24 + value_len;
+    let mut attr = vec![0_u8; attr_len];
+    attr[0..4].copy_from_slice(&0x10_u32.to_le_bytes());
+    attr[4..8].copy_from_slice(&u32::try_from(attr_len).unwrap().to_le_bytes());
+    attr[16..20].copy_from_slice(&u32::try_from(value_len).unwrap().to_le_bytes());
+    attr[20..22].copy_from_slice(&24_u16.to_le_bytes());
+    attr[24..32].copy_from_slice(&created_filetime.to_le_bytes());
+    attr[32..40].copy_from_slice(&modified_filetime.to_le_bytes());
+    attr
+}
+
+fn make_resident_data_attr(name: &str, content_len: usize) -> Vec<u8> {
+    let name_units = name.encode_utf16().collect::<Vec<_>>();
+    let name_offset = 24_usize;
+    let value_offset = name_offset + name_units.len() * 2;
+    let attr_len = (value_offset + content_len + 7) & !7;
+    let mut attr = vec![0_u8; attr_len];
+    attr[0..4].copy_from_slice(&0x80_u32.to_le_bytes());
+    attr[4..8].copy_from_slice(&u32::try_from(attr_len).unwrap().to_le_bytes());
+    attr[8] = 0;
+    attr[9] = u8::try_from(name_units.len()).unwrap();
+    attr[10..12].copy_from_slice(&u16::try_from(name_offset).unwrap().to_le_bytes());
+    attr[16..20].copy_from_slice(&u32::try_from(content_len).unwrap().to_le_bytes());
+    attr[20..22].copy_from_slice(&u16::try_from(value_offset).unwrap().to_le_bytes());
+    for (idx, unit) in name_units.into_iter().enumerate() {
+        attr[name_offset + idx * 2..name_offset + idx * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    attr
+}
+
+fn make_non_resident_data_attr(name: &str, starting_vcn: u64, real_size: u64) -> Vec<u8> {
+    let name_units = name.encode_utf16().collect::<Vec<_>>();
+    let attr_len = (0x40 + name_units.len() * 2 + 7) & !7;
+    let mut attr = vec![0_u8; attr_len];
+    attr[0..4].copy_from_slice(&0x80_u32.to_le_bytes());
+    attr[4..8].copy_from_slice(&u32::try_from(attr_len).unwrap().to_le_bytes());
+    attr[8] = 1;
+    attr[9] = u8::try_from(name_units.len()).unwrap();
+    attr[10..12].copy_from_slice(&0x40_u16.to_le_bytes());
+    attr[0x10..0x18].copy_from_slice(&starting_vcn.to_le_bytes());
+    attr[0x28..0x30].copy_from_slice(&real_size.to_le_bytes());
+    attr[0x30..0x38].copy_from_slice(&real_size.to_le_bytes());
+    attr[0x38..0x40].copy_from_slice(&real_size.to_le_bytes());
+    for (idx, unit) in name_units.into_iter().enumerate() {
+        attr[0x40 + idx * 2..0x40 + idx * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    attr
+}
+
+#[test]
+fn extracts_standard_information_mtime_and_resident_data_size() {
+    let modified_ms: i64 = 1_735_123_456_789;
+    let modified_ft = UNIX_EPOCH_FILETIME + u64::try_from(modified_ms).unwrap() * 10_000;
+    let mut bytes = record_bytes(42, 3, false, &[(5, 1, "hello.txt")]);
+    append_raw_attribute(
+        &mut bytes,
+        &make_standard_info_attr(UNIX_EPOCH_FILETIME, modified_ft),
+    );
+    // Named ADS must be ignored in favor of the unnamed $DATA stream.
+    append_raw_attribute(&mut bytes, &make_resident_data_attr("Zone.Identifier", 99));
+    append_raw_attribute(&mut bytes, &make_resident_data_attr("", 37));
+
+    let (_, record) = IndexedFileRecord::from_record_bytes(&bytes).unwrap();
+    assert_eq!(record.modified_unix_ms, Some(modified_ms));
+    assert_eq!(record.size_bytes, Some(37));
+
+    // Empty resident file yields Some(0), distinct from directories (None).
+    let mut empty_file = record_bytes(43, 1, false, &[(5, 1, "empty.txt")]);
+    append_raw_attribute(
+        &mut empty_file,
+        &make_standard_info_attr(0, UNIX_EPOCH_FILETIME - 5_000_000),
+    );
+    append_raw_attribute(&mut empty_file, &make_resident_data_attr("", 0));
+    let (_, empty_record) = IndexedFileRecord::from_record_bytes(&empty_file).unwrap();
+    assert_eq!(empty_record.modified_unix_ms, Some(-500));
+    assert_eq!(empty_record.size_bytes, Some(0));
+
+    // Directory always reports size_bytes: None even if a $DATA attribute exists, and zero FILETIME yields None.
+    let mut dir = record_bytes(44, 1, true, &[(5, 1, "subdir")]);
+    append_raw_attribute(&mut dir, &make_standard_info_attr(0, 0));
+    append_raw_attribute(&mut dir, &make_resident_data_attr("", 12));
+    let (_, dir_record) = IndexedFileRecord::from_record_bytes(&dir).unwrap();
+    assert!(dir_record.is_directory);
+    assert_eq!(dir_record.modified_unix_ms, None);
+    assert_eq!(dir_record.size_bytes, None);
+}
+
+#[test]
+fn extracts_non_resident_data_real_size_and_ignores_continuation_extents() {
+    let base_frn = (3_u64 << 48) | 0x002a;
+    let modified_ms: i64 = 1_735_200_000_000;
+    let modified_ft = UNIX_EPOCH_FILETIME + u64::try_from(modified_ms).unwrap() * 10_000;
+    let mut base = record_bytes(42, 3, false, &[(5, 1, "video.mkv")]);
+    append_raw_attribute(
+        &mut base,
+        &make_standard_info_attr(UNIX_EPOCH_FILETIME, modified_ft),
+    );
+    // Continuation extent (starting_vcn > 0) has real_size == 0 and must be ignored.
+    append_raw_attribute(&mut base, &make_non_resident_data_attr("", 1024, 0));
+    // Named non-resident ADS must also be ignored.
+    append_raw_attribute(&mut base, &make_non_resident_data_attr("extra", 0, 999));
+
+    let mut live_ext = record_bytes(43, 1, false, &[]);
+    live_ext[0x20..0x28].copy_from_slice(&base_frn.to_le_bytes());
+    append_raw_attribute(
+        &mut live_ext,
+        &make_non_resident_data_attr("", 0, 8_589_934_592),
+    );
+
+    // Freed extension carrying stale size must not override a live base record.
+    let mut freed_ext = record_bytes(44, 1, false, &[]);
+    freed_ext[0x20..0x28].copy_from_slice(&base_frn.to_le_bytes());
+    freed_ext[0x16..0x18].copy_from_slice(&0_u16.to_le_bytes());
+    append_raw_attribute(&mut freed_ext, &make_non_resident_data_attr("", 0, 111));
+
+    let base_rec = MftRecord::from_bytes_unchecked(Bytes::from(base));
+    let freed_rec = MftRecord::from_bytes_unchecked(Bytes::from(freed_ext));
+    let live_rec = MftRecord::from_bytes_unchecked(Bytes::from(live_ext));
+    let (_, record) =
+        IndexedFileRecord::from_mft_records(&base_rec, [&freed_rec, &live_rec]).unwrap();
+    assert_eq!(record.modified_unix_ms, Some(modified_ms));
+    assert_eq!(record.size_bytes, Some(8_589_934_592));
+}
+
+#[test]
+fn rejects_malformed_standard_information_and_data_bounds() {
+    let mut bad_std_info = record_bytes(42, 1, false, &[(5, 1, "a.txt")]);
+    let mut attr = make_standard_info_attr(UNIX_EPOCH_FILETIME, UNIX_EPOCH_FILETIME);
+    attr[16..20].copy_from_slice(&8_u32.to_le_bytes()); // shorter than 16 bytes
+    append_raw_attribute(&mut bad_std_info, &attr);
+    let error = IndexedFileRecord::from_record_bytes(&bad_std_info).unwrap_err();
+    assert!(error.to_string().contains("STANDARD_INFORMATION"));
+
+    let mut bad_nonres_data = record_bytes(42, 1, false, &[(5, 1, "b.txt")]);
+    let mut short_nonres = vec![0_u8; 32];
+    short_nonres[0..4].copy_from_slice(&0x80_u32.to_le_bytes());
+    short_nonres[4..8].copy_from_slice(&32_u32.to_le_bytes());
+    short_nonres[8] = 1;
+    append_raw_attribute(&mut bad_nonres_data, &short_nonres);
+    let error = IndexedFileRecord::from_record_bytes(&bad_nonres_data).unwrap_err();
+    assert!(error.to_string().contains("non-resident DATA"));
+}

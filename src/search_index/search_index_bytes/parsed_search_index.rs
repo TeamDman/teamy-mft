@@ -1,5 +1,6 @@
 use super::CachedSearchIndexLayout;
 use super::NO_PARENT_NODE;
+use super::SEARCH_INDEX_FRN_ENTRY_LEN;
 use super::SEARCH_INDEX_NODE_LEN;
 use super::SEARCH_INDEX_POSTING_RANGE_LEN;
 use super::SEARCH_INDEX_POSTING_ROW_LEN;
@@ -10,7 +11,14 @@ use super::SearchIndexPathRowView;
 use super::SearchIndexPathSegmentView;
 use super::SearchIndexPostingIter;
 use super::SearchIndexRowIter;
+use super::TERMINAL_FLAG_DELETED;
+use super::TERMINAL_FLAG_HAS_FRN;
+use super::TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS;
+use super::TERMINAL_FLAG_HAS_SIZE_BYTES;
+use crate::query::Pathlike;
 use eyre::bail;
+use rustc_hash::FxHashSet;
+use teamy_cancellation::CancellationScope;
 use zerotrie::ZeroTriePerfectHash;
 
 /// Borrowed query tables backed by a reusable [`CachedSearchIndexLayout`].
@@ -181,16 +189,320 @@ impl<'a> ParsedSearchIndex<'a> {
     ///
     /// Returns an error if `row_index` is out of bounds.
     pub fn row_has_deleted_entries(&self, row_index: u32) -> eyre::Result<bool> {
-        let row_index = row_index as usize;
-        if row_index >= self.layout.terminal_count {
-            bail!(
-                "Corrupt search index: requested terminal row {} but index contains {} rows",
-                row_index,
-                self.layout.terminal_count
-            );
+        let terminal_offset = self.terminal_row_offset(row_index as usize)?;
+        Ok(self.bytes[terminal_offset + 4] & TERMINAL_FLAG_DELETED != 0)
+    }
+
+    /// Return the stored NTFS file reference number for `row_index` in O(1).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `row_index` is out of bounds.
+    pub fn row_frn(&self, row_index: u32) -> eyre::Result<Option<u64>> {
+        let terminal_offset = self.terminal_row_offset(row_index as usize)?;
+        let flags = self.bytes[terminal_offset + 4];
+        Ok((flags & TERMINAL_FLAG_HAS_FRN != 0)
+            .then(|| SearchIndexBytes::read_u64_at(self.bytes, terminal_offset + 5)))
+    }
+
+    /// Return the stored modification timestamp (Unix milliseconds) for `row_index` in O(1).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `row_index` is out of bounds.
+    pub fn row_modified_unix_ms(&self, row_index: u32) -> eyre::Result<Option<i64>> {
+        let terminal_offset = self.terminal_row_offset(row_index as usize)?;
+        let flags = self.bytes[terminal_offset + 4];
+        Ok((flags & TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS != 0)
+            .then(|| SearchIndexBytes::read_i64_at(self.bytes, terminal_offset + 13)))
+    }
+
+    /// Return the stored logical file byte size for `row_index` in O(1).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `row_index` is out of bounds.
+    pub fn row_size_bytes(&self, row_index: u32) -> eyre::Result<Option<u64>> {
+        let terminal_offset = self.terminal_row_offset(row_index as usize)?;
+        let flags = self.bytes[terminal_offset + 4];
+        Ok((flags & TERMINAL_FLAG_HAS_SIZE_BYTES != 0)
+            .then(|| SearchIndexBytes::read_u64_at(self.bytes, terminal_offset + 21)))
+    }
+
+    /// Resolve all terminal row indices carrying `frn` in O(log N) via binary search over
+    /// the sorted v10 FRN table. Multiple rows are returned for hard-linked files.
+    #[must_use]
+    pub fn row_indices_for_frn(&self, frn: u64) -> Vec<u32> {
+        let count = self.layout.frn_entry_count;
+        if count == 0 {
+            return Vec::new();
         }
-        let terminal_offset = self.layout.terminal_offset + row_index * SEARCH_INDEX_TERMINAL_LEN;
-        Ok(self.bytes[terminal_offset + 4] != 0)
+        let table_offset = self.layout.frn_index_offset;
+        let mut low = 0_usize;
+        let mut high = count;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let entry_offset = table_offset + mid * SEARCH_INDEX_FRN_ENTRY_LEN;
+            let entry_frn = SearchIndexBytes::read_u64_at(self.bytes, entry_offset);
+            if entry_frn < frn {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let mut rows = Vec::new();
+        let mut idx = low;
+        while idx < count {
+            let entry_offset = table_offset + idx * SEARCH_INDEX_FRN_ENTRY_LEN;
+            let entry_frn = SearchIndexBytes::read_u64_at(self.bytes, entry_offset);
+            if entry_frn != frn {
+                break;
+            }
+            rows.push(SearchIndexBytes::read_u32_at(self.bytes, entry_offset + 8));
+            idx += 1;
+        }
+        rows
+    }
+
+    /// Locate a terminal row matching `path` with exact display-component spelling.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the segment or posting tables are malformed.
+    pub fn find_exact_path_row(&self, path: &Pathlike) -> eyre::Result<Option<u32>> {
+        let segments = path
+            .as_str()
+            .split(['/', '\\'])
+            .filter(|segment| !segment.is_empty())
+            .collect::<Vec<_>>();
+        let Some(&last_display) = segments.last() else {
+            return Ok(None);
+        };
+        let last_normalized = last_display.to_lowercase();
+        let Some(segment_ids) = self.segment_ids_for_normalized(&last_normalized)? else {
+            return Ok(None);
+        };
+        for segment_id in segment_ids {
+            if self.segment(segment_id)?.display_bytes() != last_display.as_bytes() {
+                continue;
+            }
+            for row_index in self.postings(segment_id)? {
+                if self.row_terminal_segment_id(row_index)? != segment_id {
+                    continue;
+                }
+                let terminal_node_index = self.row_terminal_node_index(row_index as usize)?;
+                if self.node_depth(terminal_node_index) != segments.len() {
+                    continue;
+                }
+                let mut node_index = terminal_node_index;
+                let mut matched = true;
+                for expected in segments.iter().rev() {
+                    if self.node_segment(node_index).display_bytes() != expected.as_bytes() {
+                        matched = false;
+                        break;
+                    }
+                    if let Some(parent) = self.node_parent(node_index) {
+                        node_index = parent;
+                    }
+                }
+                if matched {
+                    return Ok(Some(row_index));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Compute the newest `modified_unix_ms` among live rows under `prefix_components`,
+    /// excluding any row having a path segment below the prefix matching `excluded_segments`.
+    /// Both `prefix_components` and `excluded_segments` must be lowercase normalized.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if index posting tables are malformed or cancellation is requested.
+    pub fn subtree_max_modified_unix_ms(
+        &self,
+        prefix_components: &[String],
+        excluded_segments: &[String],
+        cancel: Option<&CancellationScope>,
+    ) -> eyre::Result<Option<i64>> {
+        Self::merged_subtree_max_modified_unix_ms(
+            self,
+            None,
+            prefix_components,
+            excluded_segments,
+            cancel,
+        )
+    }
+
+    /// Compute the newest `modified_unix_ms` under `prefix_components` across a base index
+    /// and an optional live overlay, excluding rows with any relative segment in
+    /// `excluded_segments`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if index tables are malformed or cancellation is requested.
+    pub fn merged_subtree_max_modified_unix_ms(
+        base: &Self,
+        overlay: Option<&Self>,
+        prefix_components: &[String],
+        excluded_segments: &[String],
+        cancel: Option<&CancellationScope>,
+    ) -> eyre::Result<Option<i64>> {
+        if let Some(cancel) = cancel {
+            cancel.bail_if_cancelled()?;
+        }
+        if prefix_components.is_empty() {
+            return Ok(None);
+        }
+        let overlay = overlay.filter(|overlay| overlay.row_count() != 0);
+        let mut max_modified: Option<i64> = None;
+        let mut overridden_paths = FxHashSet::<Pathlike>::default();
+
+        if let Some(overlay) = overlay {
+            let candidates = overlay.prefix_candidate_rows(prefix_components)?;
+            for (visited, row_index) in candidates.into_iter().enumerate() {
+                if visited.is_multiple_of(4096)
+                    && let Some(cancel) = cancel
+                {
+                    cancel.bail_if_cancelled()?;
+                }
+                let offset =
+                    overlay.layout.terminal_offset + row_index as usize * SEARCH_INDEX_TERMINAL_LEN;
+                let terminal_node_index = SearchIndexBytes::read_u32_at(overlay.bytes, offset);
+                if !overlay.node_matches_subtree_without_excluded(
+                    terminal_node_index,
+                    prefix_components,
+                    excluded_segments,
+                ) {
+                    continue;
+                }
+                let view = overlay.row_view(row_index as usize)?;
+                overridden_paths.insert(view.path());
+                if !view.has_deleted_entries
+                    && let Some(modified) = view.modified_unix_ms
+                {
+                    max_modified = Some(max_modified.map_or(modified, |cur| cur.max(modified)));
+                }
+            }
+        }
+
+        let base_candidates = base.prefix_candidate_rows(prefix_components)?;
+        for (visited, row_index) in base_candidates.into_iter().enumerate() {
+            if visited.is_multiple_of(4096)
+                && let Some(cancel) = cancel
+            {
+                cancel.bail_if_cancelled()?;
+            }
+            let offset =
+                base.layout.terminal_offset + row_index as usize * SEARCH_INDEX_TERMINAL_LEN;
+            let flags = base.bytes[offset + 4];
+            if flags & TERMINAL_FLAG_DELETED != 0 || flags & TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS == 0
+            {
+                continue;
+            }
+            let modified = SearchIndexBytes::read_i64_at(base.bytes, offset + 13);
+            if max_modified.is_some_and(|current| modified <= current) {
+                continue;
+            }
+            let terminal_node_index = SearchIndexBytes::read_u32_at(base.bytes, offset);
+            if !base.node_matches_subtree_without_excluded(
+                terminal_node_index,
+                prefix_components,
+                excluded_segments,
+            ) {
+                continue;
+            }
+            if !overridden_paths.is_empty() {
+                let path = base.row_view(row_index as usize)?.path();
+                if overridden_paths.contains(&path) {
+                    continue;
+                }
+            }
+            max_modified = Some(modified);
+        }
+
+        Ok(max_modified)
+    }
+
+    fn prefix_candidate_rows(&self, prefix_components: &[String]) -> eyre::Result<Vec<u32>> {
+        if prefix_components.len() == 1 {
+            if self
+                .segment_ids_for_normalized(&prefix_components[0])?
+                .is_none()
+            {
+                return Ok(Vec::new());
+            }
+            let row_count = u32::try_from(self.row_count())
+                .map_err(|error| eyre::eyre!("Search index row count exceeds u32: {error}"))?;
+            return Ok((0..row_count).collect());
+        }
+
+        let mut distinct = prefix_components.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+
+        let mut component_segments = Vec::with_capacity(distinct.len());
+        for component in &distinct {
+            let Some(segment_ids) = self.segment_ids_for_normalized(component)? else {
+                return Ok(Vec::new());
+            };
+            let segment_ids = segment_ids.collect::<Vec<_>>();
+            let mut total_postings = 0_usize;
+            for &segment_id in &segment_ids {
+                let range_offset = self.layout.posting_range_offset
+                    + segment_id as usize * SEARCH_INDEX_POSTING_RANGE_LEN;
+                total_postings +=
+                    SearchIndexBytes::read_u32_at(self.bytes, range_offset + 4) as usize;
+            }
+            if total_postings == 0 {
+                return Ok(Vec::new());
+            }
+            component_segments.push((total_postings, segment_ids));
+        }
+        component_segments.sort_unstable_by_key(|&(total_postings, _)| total_postings);
+
+        let mut iter = component_segments.into_iter();
+        let Some((_, rarest_segments)) = iter.next() else {
+            return Ok(Vec::new());
+        };
+        let mut candidates = Vec::new();
+        for segment_id in rarest_segments {
+            candidates.extend(self.postings(segment_id)?);
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        for (_, segment_ids) in iter {
+            if candidates.is_empty() {
+                break;
+            }
+            let mut next_rows = Vec::new();
+            for segment_id in segment_ids {
+                next_rows.extend(self.postings(segment_id)?);
+            }
+            next_rows.sort_unstable();
+            next_rows.dedup();
+            // Intersect sorted `candidates` with sorted `next_rows` in place.
+            let mut left = 0_usize;
+            let mut right = 0_usize;
+            let mut write = 0_usize;
+            while left < candidates.len() && right < next_rows.len() {
+                match candidates[left].cmp(&next_rows[right]) {
+                    std::cmp::Ordering::Less => left += 1,
+                    std::cmp::Ordering::Greater => right += 1,
+                    std::cmp::Ordering::Equal => {
+                        candidates[write] = candidates[left];
+                        write += 1;
+                        left += 1;
+                        right += 1;
+                    }
+                }
+            }
+            candidates.truncate(write);
+        }
+
+        Ok(candidates)
     }
 
     /// # Errors
@@ -228,22 +540,24 @@ impl<'a> ParsedSearchIndex<'a> {
     ///
     /// Returns an error if `row_index` is out of bounds.
     pub fn row_view(&self, row_index: usize) -> eyre::Result<SearchIndexPathRowView<'a>> {
-        if row_index >= self.layout.terminal_count {
-            bail!(
-                "Corrupt search index: requested terminal row {} but index contains {} rows",
-                row_index,
-                self.layout.terminal_count
-            );
-        }
-
-        let terminal_offset = self.layout.terminal_offset + row_index * SEARCH_INDEX_TERMINAL_LEN;
+        let terminal_offset = self.terminal_row_offset(row_index)?;
         let terminal_node_index = SearchIndexBytes::read_u32_at(self.bytes, terminal_offset);
-        let has_deleted_entries = self.bytes[terminal_offset + 4] != 0;
+        let flags = self.bytes[terminal_offset + 4];
+        let has_deleted_entries = flags & TERMINAL_FLAG_DELETED != 0;
+        let frn = (flags & TERMINAL_FLAG_HAS_FRN != 0)
+            .then(|| SearchIndexBytes::read_u64_at(self.bytes, terminal_offset + 5));
+        let modified_unix_ms = (flags & TERMINAL_FLAG_HAS_MODIFIED_UNIX_MS != 0)
+            .then(|| SearchIndexBytes::read_i64_at(self.bytes, terminal_offset + 13));
+        let size_bytes = (flags & TERMINAL_FLAG_HAS_SIZE_BYTES != 0)
+            .then(|| SearchIndexBytes::read_u64_at(self.bytes, terminal_offset + 21));
 
         Ok(SearchIndexPathRowView {
             parsed: self.clone(),
             terminal_node_index,
             has_deleted_entries,
+            frn,
+            modified_unix_ms,
+            size_bytes,
         })
     }
 
@@ -398,7 +712,7 @@ impl<'a> ParsedSearchIndex<'a> {
         (parent != NO_PARENT_NODE).then_some(parent)
     }
 
-    fn row_terminal_node_index(&self, row_index: usize) -> eyre::Result<u32> {
+    fn terminal_row_offset(&self, row_index: usize) -> eyre::Result<usize> {
         if row_index >= self.layout.terminal_count {
             bail!(
                 "Corrupt search index: requested terminal row {} but index contains {} rows",
@@ -407,7 +721,11 @@ impl<'a> ParsedSearchIndex<'a> {
             );
         }
 
-        let terminal_offset = self.layout.terminal_offset + row_index * SEARCH_INDEX_TERMINAL_LEN;
+        Ok(self.layout.terminal_offset + row_index * SEARCH_INDEX_TERMINAL_LEN)
+    }
+
+    fn row_terminal_node_index(&self, row_index: usize) -> eyre::Result<u32> {
+        let terminal_offset = self.terminal_row_offset(row_index)?;
         Ok(SearchIndexBytes::read_u32_at(self.bytes, terminal_offset))
     }
 
@@ -418,6 +736,47 @@ impl<'a> ParsedSearchIndex<'a> {
             node_index = parent;
         }
         depth
+    }
+
+    fn node_matches_subtree_without_excluded(
+        &self,
+        terminal_node_index: u32,
+        prefix_components: &[String],
+        excluded_segments: &[String],
+    ) -> bool {
+        let row_depth = self.node_depth(terminal_node_index);
+        let prefix_depth = prefix_components.len();
+        if row_depth < prefix_depth {
+            return false;
+        }
+
+        let mut node_index = terminal_node_index;
+        for _ in 0..row_depth - prefix_depth {
+            if !excluded_segments.is_empty() {
+                let normalized = self.node_segment(node_index).normalized;
+                if excluded_segments
+                    .iter()
+                    .any(|excluded| excluded.as_str() == normalized)
+                {
+                    return false;
+                }
+            }
+            let Some(parent) = self.node_parent(node_index) else {
+                return false;
+            };
+            node_index = parent;
+        }
+
+        for expected_component in prefix_components.iter().rev() {
+            if self.node_segment(node_index).normalized != expected_component.as_str() {
+                return false;
+            }
+            if let Some(parent) = self.node_parent(node_index) {
+                node_index = parent;
+            }
+        }
+
+        true
     }
 
     fn node_matches_normalized_path_components(

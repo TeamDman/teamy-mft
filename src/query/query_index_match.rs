@@ -330,14 +330,23 @@ mod tests {
             SearchIndexPathRow {
                 path: String::from("C:\\src\\flower.jar").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from("C:\\pkg\\flowchart.txt").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from("C:\\pkg\\trees.zip").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
         ])
     }
@@ -387,14 +396,23 @@ mod tests {
             SearchIndexPathRow {
                 path: String::from("C:\\repo\\project.git").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from("C:\\repo\\.git\\objects\\pack\\pack-a.rev").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from("C:\\repo\\.git\\refs\\remotes\\origin\\main").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
         ])?;
         let rule = ".git>".parse::<QueryRule>().expect("rule should parse");
@@ -413,18 +431,30 @@ mod tests {
             SearchIndexPathRow {
                 path: String::from("C:\\repo\\package.json").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from("C:\\repo\\my-package.json").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from("C:\\repo\\package.json.backup").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
             SearchIndexPathRow {
                 path: String::from("C:\\repo\\package.json\\README.md").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             },
         ])?;
         let rule = "<package.json>"

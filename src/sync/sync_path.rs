@@ -34,6 +34,9 @@ pub fn sync_path_into_published_overlay(sync_dir: &Path, path: &str) -> eyre::Re
     let row = SearchIndexPathRow {
         path: rendered_path.into(),
         has_deleted_entries: !target_path.exists(),
+        frn: None,
+        modified_unix_ms: None,
+        size_bytes: None,
     };
     update.reconcile_paths(&target_path, false, std::slice::from_ref(&row))?;
     update.publish(&published_paths)?;
@@ -87,6 +90,9 @@ fn collect_recursive_rows(target_path: &Path) -> eyre::Result<Vec<SearchIndexPat
     let mut rows = vec![SearchIndexPathRow {
         path: target_path.display().to_string().into(),
         has_deleted_entries: false,
+        frn: None,
+        modified_unix_ms: None,
+        size_bytes: None,
     }];
     let mut directories = vec![target_path.to_path_buf()];
     while let Some(directory) = directories.pop() {
@@ -103,6 +109,9 @@ fn collect_recursive_rows(target_path: &Path) -> eyre::Result<Vec<SearchIndexPat
             rows.push(SearchIndexPathRow {
                 path: entry_path.display().to_string().into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             });
             if file_type.is_dir() {
                 directories.push(entry_path);
@@ -195,6 +204,8 @@ mod tests {
                 9,
                 IndexedFileRecord {
                     is_directory: false,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: vec![IndexedFileLink {
                         parent_frn: 5,
                         name: "existing.txt".into(),
@@ -219,6 +230,8 @@ mod tests {
                     5,
                     IndexedFileRecord {
                         is_directory: true,
+                        modified_unix_ms: None,
+                        size_bytes: None,
                         links: Vec::new(),
                     },
                 )]
@@ -232,6 +245,9 @@ mod tests {
             &[SearchIndexPathRow {
                 path: String::from(r"C:\existing.txt").into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             }],
         )?
         .with_state(IndexState::Overlay(delta.clone()))

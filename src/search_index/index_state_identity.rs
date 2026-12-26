@@ -1,6 +1,6 @@
 use uuid::Uuid;
 
-pub(super) const INDEX_STATE_MAGIC: &[u8; 8] = b"TMFTST8\0";
+pub(super) const INDEX_STATE_MAGIC: &[u8; 8] = b"TMFTST10";
 const STATE_KIND_OFFSET: usize = INDEX_STATE_MAGIC.len();
 const GENERATION_OFFSET: usize = STATE_KIND_OFFSET + size_of::<u8>();
 pub(super) const INDEX_STATE_IDENTITY_LEN: usize = GENERATION_OFFSET + size_of::<uuid::Bytes>();

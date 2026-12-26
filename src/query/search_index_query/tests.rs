@@ -28,10 +28,16 @@ fn empty_stateful_overlay_preserves_base_stream_order_and_early_stop() -> eyre::
         SearchIndexPathRow {
             path: r"C:\zeta.txt".into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: r"C:\alpha.txt".into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
     ])?;
     let cursor = IndexedJournalCursor {
@@ -90,6 +96,9 @@ fn visitor_overlay_state_wins_before_deleted_visibility() -> eyre::Result<()> {
                 &[SearchIndexPathRow {
                     path: r"C:\cache\CACHEDIR.TAG".into(),
                     has_deleted_entries: deleted,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 }],
             )?
             .write_to_path(path)?;
@@ -140,6 +149,9 @@ fn visitor_errors_do_not_claim_an_existing_index_is_missing() -> eyre::Result<()
         let rows = [SearchIndexPathRow {
             path: String::from(r"C:\example.jpg").into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         }];
         for index_path in [&paths.base_index_path, &paths.overlay_index_path]
             .into_iter()
@@ -185,6 +197,9 @@ fn missing_base_index_reports_the_current_sync_command() -> eyre::Result<()> {
                 &[SearchIndexPathRow {
                     path: String::from(r"C:\example.jpg").into(),
                     has_deleted_entries: false,
+                    frn: None,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                 }],
             )?
             .write_to_path(&paths.overlay_index_path)?;
@@ -295,6 +310,9 @@ fn scope_prefilter_excludes_out_of_scope_match_all_rows() -> eyre::Result<()> {
         SearchIndexPathRow {
             path: in_scope_file.to_string_lossy().to_string().into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: out_of_scope_same_components
@@ -302,10 +320,16 @@ fn scope_prefilter_excludes_out_of_scope_match_all_rows() -> eyre::Result<()> {
                 .to_string()
                 .into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: nested_in_scope_file.to_string_lossy().to_string().into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
     ])?;
 
@@ -355,14 +379,23 @@ fn multiple_scopes_union_prefilter_matches() -> eyre::Result<()> {
         SearchIndexPathRow {
             path: alpha_file.to_string_lossy().to_string().into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: out_of_scope_file.to_string_lossy().to_string().into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
         SearchIndexPathRow {
             path: beta_file.to_string_lossy().to_string().into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         },
     ])?;
 

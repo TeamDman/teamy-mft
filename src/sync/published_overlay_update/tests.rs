@@ -43,6 +43,8 @@ fn native_reconciliation_requires_persisted_volume_identity_before_reads() -> ey
                 5,
                 IndexedFileRecord {
                     is_directory: true,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: Vec::new(),
                 },
             )]
@@ -67,6 +69,9 @@ fn native_reconciliation_requires_persisted_volume_identity_before_reads() -> ey
             &[SearchIndexPathRow {
                 path: r"C:\new.txt".into(),
                 has_deleted_entries: false,
+                frn: None,
+                modified_unix_ms: None,
+                size_bytes: None,
             }],
         )
         .unwrap_err();
@@ -140,6 +145,8 @@ fn manually_discovered_subtree_resumes_with_identities_for_later_renames() -> ey
             5,
             IndexedFileRecord {
                 is_directory: true,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: Vec::new(),
             },
         )]
@@ -151,6 +158,8 @@ fn manually_discovered_subtree_resumes_with_identities_for_later_renames() -> ey
             10,
             IndexedFileRecord {
                 is_directory: true,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn: 5,
                     name: "folder".into(),
@@ -162,6 +171,8 @@ fn manually_discovered_subtree_resumes_with_identities_for_later_renames() -> ey
             11,
             IndexedFileRecord {
                 is_directory: false,
+                modified_unix_ms: None,
+                size_bytes: None,
                 links: vec![IndexedFileLink {
                     parent_frn: 10,
                     name: "new.txt".into(),
@@ -177,6 +188,9 @@ fn manually_discovered_subtree_resumes_with_identities_for_later_renames() -> ey
         &[SearchIndexPathRow {
             path: r"C:\folder\new.txt".into(),
             has_deleted_entries: false,
+            frn: None,
+            modified_unix_ms: None,
+            size_bytes: None,
         }],
         [11].into_iter().collect(),
         |frn| Ok(native.get(&frn).cloned()),
@@ -202,6 +216,7 @@ fn manually_discovered_subtree_resumes_with_identities_for_later_renames() -> ey
             usn,
             reason,
             file_attributes: 0x10,
+            timestamp_unix_ms: None,
             name: name.into(),
         })?;
     }
@@ -220,6 +235,8 @@ fn manual_link_removal_preserves_other_native_links_and_saved_cursor() -> eyre::
                 5,
                 IndexedFileRecord {
                     is_directory: true,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: Vec::new(),
                 },
             ),
@@ -227,6 +244,8 @@ fn manual_link_removal_preserves_other_native_links_and_saved_cursor() -> eyre::
                 10,
                 IndexedFileRecord {
                     is_directory: false,
+                    modified_unix_ms: None,
+                    size_bytes: None,
                     links: vec![
                         IndexedFileLink {
                             parent_frn: 5,
@@ -247,6 +266,8 @@ fn manual_link_removal_preserves_other_native_links_and_saved_cursor() -> eyre::
     )?;
     let current = IndexedFileRecord {
         is_directory: false,
+        modified_unix_ms: None,
+        size_bytes: None,
         links: vec![IndexedFileLink {
             parent_frn: 5,
             name: "kept.txt".into(),

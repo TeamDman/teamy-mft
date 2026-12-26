@@ -3,12 +3,16 @@ use super::SearchIndexPathSegmentIter;
 use crate::query::Pathlike;
 use crate::search_index::SearchIndexPathRow;
 
-/// A terminal path and its deletion state, reconstructed from the shared parent table.
+/// A terminal path, its deletion state, and optional NTFS file metadata,
+/// reconstructed from the shared parent table.
 #[derive(Debug, Clone)]
 pub struct SearchIndexPathRowView<'a> {
     pub(super) parsed: ParsedSearchIndex<'a>,
     pub(super) terminal_node_index: u32,
     pub has_deleted_entries: bool,
+    pub frn: Option<u64>,
+    pub modified_unix_ms: Option<i64>,
+    pub size_bytes: Option<u64>,
 }
 
 impl SearchIndexPathRowView<'_> {
@@ -45,6 +49,9 @@ impl SearchIndexPathRowView<'_> {
         SearchIndexPathRow {
             path: self.path(),
             has_deleted_entries: self.has_deleted_entries,
+            frn: self.frn,
+            modified_unix_ms: self.modified_unix_ms,
+            size_bytes: self.size_bytes,
         }
     }
 }

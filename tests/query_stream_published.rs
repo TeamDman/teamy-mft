@@ -198,6 +198,9 @@ mod tests {
                 needle_index: 0,
                 path: r"C:\Archive\Video [yt_dQw4w9WgXcQ].mkv".to_owned().into(),
                 has_deleted_entries: false,
+                frn: Some((2_u64 << 48) | 0x004d),
+                size_bytes: Some(12_345),
+                modified_unix_ms: Some(1_735_000_000_000),
             })
             .await
             .unwrap();
@@ -229,6 +232,9 @@ mod tests {
             path: r"C:\qualified\CACHEDIR.TAG".to_owned().into(),
             has_deleted_entries: false,
             is_filtered: true,
+            frn: Some((1_u64 << 48) | 0x002a),
+            size_bytes: Some(256),
+            modified_unix_ms: Some(1_735_000_000_000),
         }
     }
 
@@ -454,6 +460,9 @@ mod tests {
                     needle_index: 0,
                     path: r"C:\Archive\Video [yt_dQw4w9WgXcQ].mkv".to_owned().into(),
                     has_deleted_entries: false,
+                    frn: Some((2_u64 << 48) | 0x004d),
+                    size_bytes: Some(12_345),
+                    modified_unix_ms: Some(1_735_000_000_000),
                 }
             );
             logs.await.unwrap();

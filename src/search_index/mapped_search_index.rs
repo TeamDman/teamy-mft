@@ -153,6 +153,50 @@ impl MappedSearchIndex {
 
         Ok(rows)
     }
+
+    /// Resolve all rows carrying `frn` in O(log N) using the v10 sorted FRN table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the mapped search index tables are malformed.
+    pub fn lookup_frn(&self, frn: u64) -> eyre::Result<Vec<SearchIndexPathRow>> {
+        let parsed = SearchIndexBytes::new(&self.mmap).parse_trusted_for_query()?;
+        let row_indices = parsed.row_indices_for_frn(frn);
+        let mut rows = Vec::with_capacity(row_indices.len());
+        for row_index in row_indices {
+            rows.push(parsed.row_view(row_index as usize)?.to_owned());
+        }
+        Ok(rows)
+    }
+
+    /// Return the newest `modified_unix_ms` among live entries under `prefix`, excluding any
+    /// entry with a path segment below `prefix` matching `excluded_segments` (case-insensitive).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the mapped search index tables are malformed.
+    pub fn subtree_max_modified_unix_ms(
+        &self,
+        prefix: impl AsRef<Path>,
+        excluded_segments: &[&str],
+    ) -> eyre::Result<Option<i64>> {
+        let parsed = SearchIndexBytes::new(&self.mmap).parse_trusted_for_query()?;
+        let raw = prefix.as_ref().to_string_lossy();
+        let trimmed = raw
+            .strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix(r"\??\"))
+            .unwrap_or(raw.as_ref());
+        let prefix_components = trimmed
+            .split(['\\', '/'])
+            .filter(|segment| !segment.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        let excluded = excluded_segments
+            .iter()
+            .map(|segment| segment.to_lowercase())
+            .collect::<Vec<_>>();
+        parsed.subtree_max_modified_unix_ms(&prefix_components, &excluded, None)
+    }
 }
 
 #[cfg(test)]
