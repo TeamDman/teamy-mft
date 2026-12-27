@@ -170,6 +170,15 @@ mod tests {
             std::future::poll_fn(|_| unreachable!())
         }
 
+        fn apply_signed_update(
+            &self,
+            _: ApplySignedUpdateRequest,
+            _: vox::Tx<DaemonLogWireEvent>,
+        ) -> impl std::future::Future<Output = Result<ApplySignedUpdateResponse, MachineError>>
+        {
+            std::future::poll_fn(|_| unreachable!())
+        }
+
         async fn query_stream(
             &self,
             query_plan: QueryPlan,
@@ -387,6 +396,36 @@ mod tests {
         })
         .await
         .expect("USN journal RPC must complete without drive access");
+    }
+
+    #[test]
+    fn actual_apply_signed_update_schema_is_valid() {
+        let descriptor = actual_rpc::machine_daemon_rpc_service_descriptor();
+        let update_method = descriptor
+            .methods
+            .iter()
+            .find(|method| method.method_name == "apply_signed_update")
+            .unwrap();
+        assert_ne!(
+            vox_types::SchemaSendTracker::plan_for_method_args(update_method)
+                .unwrap()
+                .to_payload()
+                .0,
+            Vec::new()
+        );
+        for shape in [
+            ApplySignedUpdateRequest::SHAPE,
+            ApplySignedUpdateResponse::SHAPE,
+            teamy_mft::machine::update::SignedUpdateManifest::SHAPE,
+        ] {
+            assert_ne!(
+                vox_types::SchemaSendTracker::plan_for_shape(shape)
+                    .unwrap()
+                    .to_payload()
+                    .0,
+                Vec::new()
+            );
+        }
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ mod observed_usn_event;
 pub mod security;
 pub mod service;
 pub mod status;
+pub mod update;
 pub mod usn;
 
 pub use config::PublishedCheckpoint;

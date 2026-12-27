@@ -1,3 +1,5 @@
+mod apply_signed_update_request;
+mod apply_signed_update_response;
 mod build_info;
 mod correlation_id;
 mod daemon_log_event;
@@ -12,6 +14,8 @@ mod status_response;
 mod usn_journal_request;
 mod usn_journal_status;
 
+pub use apply_signed_update_request::ApplySignedUpdateRequest;
+pub use apply_signed_update_response::ApplySignedUpdateResponse;
 pub use build_info::DaemonBuildInfo;
 pub use build_info::PingResponse;
 pub use correlation_id::CorrelationId;

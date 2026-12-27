@@ -1,3 +1,5 @@
+use crate::daemon::ApplySignedUpdateRequest;
+use crate::daemon::ApplySignedUpdateResponse;
 use crate::daemon::CorrelationId;
 use crate::daemon::DaemonLogWireEvent;
 use crate::daemon::LogStreamRequest;
@@ -67,4 +69,10 @@ pub trait MachineDaemonRpc {
         logs: vox::Tx<DaemonLogWireEvent>,
         cancel: vox::Rx<u8>,
     ) -> Result<(), MachineError>;
+
+    async fn apply_signed_update(
+        &self,
+        request: ApplySignedUpdateRequest,
+        logs: vox::Tx<DaemonLogWireEvent>,
+    ) -> Result<ApplySignedUpdateResponse, MachineError>;
 }

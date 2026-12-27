@@ -1,3 +1,5 @@
+pub use crate::daemon::ApplySignedUpdateRequest;
+pub use crate::daemon::ApplySignedUpdateResponse;
 pub use crate::daemon::CorrelationId;
 pub use crate::daemon::DaemonBuildInfo;
 pub use crate::daemon::DegradedDriveStatus;
@@ -200,6 +202,19 @@ pub fn ping(
 pub fn shutdown(config: &MachineConfig, logs: vox::Tx<DaemonLogWireEvent>) -> eyre::Result<()> {
     with_client(config, "shutdown", move |client| async move {
         client.shutdown(logs).await
+    })
+}
+
+/// # Errors
+///
+/// Returns an error if the daemon transport cannot be reached or the signed update is rejected.
+pub fn apply_signed_update(
+    config: &MachineConfig,
+    request: ApplySignedUpdateRequest,
+    logs: vox::Tx<DaemonLogWireEvent>,
+) -> eyre::Result<ApplySignedUpdateResponse> {
+    with_client(config, "apply_signed_update", move |client| async move {
+        client.apply_signed_update(request, logs).await
     })
 }
 

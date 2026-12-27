@@ -5,6 +5,8 @@ use crate::machine::MachineConfig;
 use crate::machine::daemon_log::daemon_log_hub;
 use crate::machine::daemon_log::spawn_correlation_log_forwarder;
 use crate::machine::daemon_log::stop_log_forwarder;
+use crate::machine::ipc::ApplySignedUpdateRequest;
+use crate::machine::ipc::ApplySignedUpdateResponse;
 use crate::machine::ipc::CorrelationId;
 use crate::machine::ipc::DegradedDriveStatus;
 use crate::machine::ipc::LogStreamRequest;
@@ -101,6 +103,7 @@ struct MachineDaemonService {
     config: MachineConfig,
     worker: DaemonWorker,
     cancellation_scope: CancellationScope,
+    update_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug)]
@@ -1430,6 +1433,7 @@ impl MachineDaemonService {
             config,
             worker,
             cancellation_scope,
+            update_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -2094,6 +2098,50 @@ impl MachineDaemonRpc for MachineDaemonService {
         let _ = logs.close(Vec::default().into()).await;
         Ok(())
     }
+
+    async fn apply_signed_update(
+        &self,
+        request: ApplySignedUpdateRequest,
+        logs: vox::Tx<crate::machine::daemon_log::DaemonLogWireEvent>,
+    ) -> Result<ApplySignedUpdateResponse, MachineError> {
+        let correlation_id = next_correlation_id("apply_signed_update");
+        let log_forwarder = spawn_correlation_log_forwarder(correlation_id.clone(), logs);
+        let config = self.config.clone();
+        let update_lock = Arc::clone(&self.update_lock);
+        let cancellation_scope = self.cancellation_scope.clone();
+        let span = tracing::info_span!(
+            "daemon_rpc",
+            correlation_id = %correlation_id,
+            rpc_method = "apply_signed_update"
+        );
+        let response = async move {
+            let _guard = update_lock.lock().await;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::machine::update::apply_signed_update::apply_signed_update(&config, &request)
+            })
+            .await
+            .map_err(|error| {
+                MachineError::degraded(format!("Signed update worker task failed: {error}"))
+            })?
+            .map_err(|error| MachineError::request_invalid(error.to_string()))?;
+
+            tracing::info!(
+                staged_sha256 = %result.staged_sha256,
+                signer_sha256 = %result.signer_sha256,
+                update_sequence = result.update_sequence,
+                "Signed daemon update verified and swapped; initiating graceful service shutdown"
+            );
+            cancellation_scope.request_cancel("Daemon restarting to apply signed update");
+            if let Some(handle) = current_service_status_handle() {
+                let _ = set_service_status(handle, SERVICE_STOP_PENDING);
+            }
+            Ok(result)
+        }
+        .instrument(span)
+        .await;
+        stop_log_forwarder(log_forwarder).await;
+        response
+    }
 }
 
 fn system_time_to_unix_ms(value: std::time::SystemTime) -> u64 {
@@ -2324,6 +2372,11 @@ fn run_daemon_runtime(
             idle_timeout_secs = config.idle_timeout_secs,
             "Daemon named pipe bound and ready"
         );
+        let installed_exe = config.installed_service_exe_path.as_ref().map_or_else(
+            crate::machine::config::installed_service_exe_path,
+            |path| path.as_path().to_path_buf(),
+        );
+        crate::machine::update::apply_signed_update::cleanup_previous_service_binary(&installed_exe);
 
         loop {
             if cancellation_scope.is_cancelled() {
@@ -2364,6 +2417,11 @@ fn run_daemon_runtime(
                 }
                 () = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
+        }
+
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while active_connections.load(Ordering::Relaxed) > 0 && Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
         service.worker.flush();
@@ -2537,6 +2595,7 @@ mod tests {
                     cancellation_scope: scope.clone(),
                 },
                 cancellation_scope: scope.clone(),
+                update_lock: Arc::new(tokio::sync::Mutex::new(())),
             };
             let (client_link, server_link) = vox::memory_link_pair(16);
             let server = tokio::spawn(async move {
@@ -2901,6 +2960,7 @@ mod tests {
                         cancellation_scope: scope.clone(),
                     },
                     cancellation_scope: scope.clone(),
+                    update_lock: Arc::new(tokio::sync::Mutex::new(())),
                 };
                 let (client_link, server_link) = vox::memory_link_pair(16);
                 let server = tokio::spawn(async move {
@@ -2952,6 +3012,70 @@ mod tests {
                 assert_eq!(
                     received[1].path.as_str(),
                     r"C:\Archive\Post [x_1893204912345678901].json"
+                );
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn daemon_apply_signed_update_fails_closed_without_policy_over_vox() -> eyre::Result<()> {
+        CancellationToken::new()
+            .with_async_scope(|scope| async move {
+                let temp_dir = tempfile::tempdir()?;
+                let sync_dir = temp_dir.path().to_path_buf();
+                let config = MachineConfig::new(String::new(), Some(sync_dir.clone()));
+                let (tx, _rx) = crossbeam_channel::unbounded();
+                let service = MachineDaemonService {
+                    config,
+                    worker: DaemonWorker {
+                        tx,
+                        status: Arc::new(StdMutex::new(DaemonWorkerStatusSnapshot::default())),
+                        drive_workers: Arc::new(StdMutex::new(FxHashMap::default())),
+                        sync_dir,
+                        cancellation_token: CancellationToken::new(),
+                        cancellation_scope: scope.clone(),
+                    },
+                    cancellation_scope: scope.clone(),
+                    update_lock: Arc::new(tokio::sync::Mutex::new(())),
+                };
+                let (client_link, server_link) = vox::memory_link_pair(16);
+                let server = tokio::spawn(async move {
+                    vox::acceptor_on(server_link)
+                        .on_lane(MachineDaemonRpcDispatcher::new(service))
+                        .establish_connection()
+                        .await
+                });
+                let client = vox::initiator_on(client_link)
+                    .establish::<MachineDaemonRpcClient>()
+                    .await?;
+                let _connection = server.await??;
+
+                let (logs_tx, _logs_rx) = vox::channel();
+                let request = crate::machine::ipc::ApplySignedUpdateRequest {
+                    candidate_exe_path: temp_dir.path().join("candidate.exe").display().to_string(),
+                    manifest: crate::machine::update::SignedUpdateManifest {
+                        schema_version: 1,
+                        target_service: String::from("teamy-mft-daemon"),
+                        app_version: String::from("0.7.2"),
+                        git_revision: String::from("abcdef1"),
+                        build_unix_ms: 9_999_999_999_999,
+                        update_sequence: 1,
+                        exe_sha256: "a".repeat(64),
+                    },
+                    phone_cosignature_b64: None,
+                };
+                let error = client
+                    .apply_signed_update(request, logs_tx)
+                    .await
+                    .expect_err("apply_signed_update without policy must fail closed");
+                assert!(
+                    matches!(error, vox::VoxError::User(ref user_err) if user_err.kind == MachineErrorKind::RequestInvalid && user_err.message.contains("Signed self-updates are disabled")),
+                    "unexpected error: {error:?}"
+                );
+                assert!(
+                    !scope.is_cancelled(),
+                    "rejected signed update must not shut down the daemon"
                 );
                 Ok(())
             })

@@ -57,6 +57,13 @@ impl ServiceStatusArgs {
                     installed_service_exe_path.display()
                 )?;
             }
+            if let Some(policy) = &config.signed_update_policy {
+                writeln!(
+                    writer,
+                    "machine-signed-update-pinned-signer={}",
+                    policy.pinned_signer_sha256
+                )?;
+            }
         }
         if let Some(ready_daemon) = daemon_ready {
             writeln!(

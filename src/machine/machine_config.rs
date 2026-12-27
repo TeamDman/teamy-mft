@@ -6,6 +6,7 @@ use crate::machine::config::FacetPathBuf;
 use crate::machine::config::default_sync_dir;
 use crate::machine::config::is_access_denied_error;
 use crate::machine::config::machine_config_path;
+use crate::machine::update::SignedUpdatePolicy;
 use facet::Facet;
 use std::fs;
 use std::io;
@@ -25,6 +26,10 @@ pub struct MachineConfig {
     /// [`Self::with_normalized_defaults`] fills it during load.
     #[facet(default)]
     pub installed_service_exe_path: Option<FacetPathBuf>,
+    /// Optional policy enabling unprivileged signed self-updates verified by the
+    /// `LocalSystem` daemon. `None` on standalone/work installations and legacy configs.
+    #[facet(default)]
+    pub signed_update_policy: Option<SignedUpdatePolicy>,
 }
 
 impl MachineConfig {
@@ -40,6 +45,7 @@ impl MachineConfig {
             installed_service_exe_path: Some(
                 crate::machine::config::installed_service_exe_path().into(),
             ),
+            signed_update_policy: None,
         }
     }
 
@@ -140,8 +146,23 @@ mod tests {
             config.installed_service_exe_path,
             Some(crate::machine::config::installed_service_exe_path().into())
         );
+        assert_eq!(config.signed_update_policy, None);
         let serialized = facet_json::to_string(&config)?;
         assert!(!serialized.contains("ignored_rules_path_patterns"));
+        Ok(())
+    }
+
+    #[test]
+    fn machine_config_roundtrips_with_signed_update_policy() -> eyre::Result<()> {
+        let mut config = MachineConfig::new(String::from("S-1-5-21-1-2-3-1001"), None);
+        let policy = crate::machine::update::SignedUpdatePolicy::new(
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+        )?;
+        config.signed_update_policy = Some(policy.clone());
+
+        let json = facet_json::to_string_pretty(&config)?;
+        let decoded = facet_json::from_str::<MachineConfig>(&json)?;
+        assert_eq!(decoded.signed_update_policy, Some(policy));
         Ok(())
     }
 }

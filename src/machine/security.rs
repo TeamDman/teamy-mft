@@ -713,6 +713,19 @@ pub fn private_snapshot_sddl(current_process_sid: &str) -> String {
 ///
 /// Returns descriptor or file creation errors.
 pub(crate) fn create_private_snapshot(parent: &Path) -> eyre::Result<tempfile::NamedTempFile> {
+    create_private_snapshot_with_affix(parent, ".mft-staging-", "")
+}
+
+/// Create a private staging file with a protected DACL and explicit filename prefix/suffix.
+///
+/// # Errors
+///
+/// Returns descriptor or file creation errors.
+pub(crate) fn create_private_snapshot_with_affix(
+    parent: &Path,
+    prefix: &str,
+    suffix: &str,
+) -> eyre::Result<tempfile::NamedTempFile> {
     use std::os::windows::io::FromRawHandle;
     use windows::Win32::Storage::FileSystem::CREATE_NEW;
     use windows::Win32::Storage::FileSystem::CreateFileW;
@@ -739,7 +752,8 @@ pub(crate) fn create_private_snapshot(parent: &Path) -> eyre::Result<tempfile::N
         bInheritHandle: false.into(),
     };
     Ok(tempfile::Builder::new()
-        .prefix(".mft-staging-")
+        .prefix(prefix)
+        .suffix(suffix)
         .make_in(parent, |path| {
             let wide = path.easy_pcwstr().map_err(std::io::Error::other)?;
             let handle = unsafe {
