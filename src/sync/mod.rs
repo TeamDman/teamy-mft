@@ -1,6 +1,7 @@
 mod if_exists_output_behaviour;
 mod published_overlay_update;
 mod sync_decision;
+mod sync_disk_space_preflight;
 mod sync_index;
 mod sync_mft;
 mod sync_path;
@@ -10,6 +11,9 @@ mod sync_result;
 
 pub use if_exists_output_behaviour::IfExistsOutputBehaviour;
 pub use sync_decision::SyncDecision;
+pub use sync_disk_space_preflight::SyncDiskSpacePreflight;
+pub use sync_disk_space_preflight::SyncDiskSpacePreflightDrive;
+pub use sync_disk_space_preflight::SyncDiskSpacePreflightReport;
 use sync_index::SyncIndex;
 pub use sync_mft::SyncMft;
 pub use sync_path::sync_path_into_published_overlay;

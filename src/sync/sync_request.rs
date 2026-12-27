@@ -19,6 +19,7 @@ use crate::search_index::search_index_bytes::SearchIndexBytes;
 use crate::search_index::search_index_bytes::SearchIndexBytesMut;
 use crate::sync::IfExistsOutputBehaviour;
 use crate::sync::SyncDecision;
+use crate::sync::SyncDiskSpacePreflight;
 use crate::sync::SyncIndex;
 use crate::sync::SyncMft;
 use crate::sync::SyncResult;
@@ -60,6 +61,26 @@ impl SyncRequest {
         crate::machine::security::verify_no_reparse_point_in_path(&self.sync_dir)?;
         let _directory_guard = DirectoryExclusivityGuard::acquire(&self.sync_dir)?;
         let drives = self.prepare()?;
+        let pool = self.build_index_pool()?;
+        let parallel = pool.current_num_threads().max(1);
+        if drives
+            .values()
+            .any(|(_, decision)| *decision != SyncDecision::Skip)
+        {
+            cancel.bail_if_cancelled()?;
+            let report =
+                SyncDiskSpacePreflight::collect(&self.sync_dir, &drives, parallel)?.verify()?;
+            tracing::info!(
+                sync_dir = %self.sync_dir.display(),
+                available_bytes = report.available_bytes,
+                required_peak_bytes = report.required_peak_bytes,
+                peak_mft_staging_bytes = report.peak_mft_staging_bytes,
+                peak_index_staging_bytes = report.peak_index_staging_bytes,
+                net_mft_growth_bytes = report.net_mft_growth_bytes,
+                parallel = report.effective_parallel,
+                "Disk-space preflight passed"
+            );
+        }
         let mut live_drives = Vec::new();
         let mut snapshot_cursors = FxHashMap::default();
         let mut skipped_drives = Vec::new();
@@ -114,7 +135,7 @@ impl SyncRequest {
                 }
             }
         }
-        self.execute_drives(&drives, &snapshot_cursors, cancel)
+        self.execute_drives_with_pool(&drives, &snapshot_cursors, pool, cancel)
             .await?;
         Self::publish_sidecars(&drives)?;
 
@@ -221,40 +242,60 @@ impl SyncRequest {
         Ok(drives)
     }
 
+    fn build_index_pool(&self) -> eyre::Result<Arc<rayon::ThreadPool>> {
+        // A private pool bounds Rayon scans, fixups and path resolution as well as drive jobs.
+        // Never change the daemon's global Rayon pool or its live-query worker policy.
+        let builder = rayon::ThreadPoolBuilder::new();
+        Ok(Arc::new(
+            match self.parallel {
+                ParallelismLimit::Automatic => builder,
+                ParallelismLimit::Fixed(limit) => builder.num_threads(limit.get()),
+            }
+            .build()?,
+        ))
+    }
+
     /// # Errors
     ///
     /// Returns acquisition, indexing or worker errors after draining all work.
+    #[cfg(test)]
     async fn execute_drives(
         &self,
         drives: &BTreeMap<DriveLetter, (DriveArtifactInfo, SyncDecision)>,
         snapshot_cursors: &FxHashMap<DriveLetter, IndexedJournalCursor>,
         cancel: &CancellationScope,
     ) -> eyre::Result<()> {
+        let pool = self.build_index_pool()?;
+        self.execute_drives_with_pool(drives, snapshot_cursors, pool, cancel)
+            .await
+    }
+
+    /// # Errors
+    ///
+    /// Returns acquisition, indexing or worker errors after draining all work.
+    async fn execute_drives_with_pool(
+        &self,
+        drives: &BTreeMap<DriveLetter, (DriveArtifactInfo, SyncDecision)>,
+        snapshot_cursors: &FxHashMap<DriveLetter, IndexedJournalCursor>,
+        pool: Arc<rayon::ThreadPool>,
+        cancel: &CancellationScope,
+    ) -> eyre::Result<()> {
         let mft_already_exists = drives
             .values()
             .filter(|(_, decision)| *decision == SyncDecision::Index)
             .map(|(info, _)| Ok(info.clone()));
-        // A private pool bounds Rayon scans, fixups and path resolution as well as drive jobs.
-        // Never change the daemon's global Rayon pool or its live-query worker policy.
-        let builder = rayon::ThreadPoolBuilder::new();
-        let pool = Arc::new(
-            match self.parallel {
-                ParallelismLimit::Automatic => builder,
-                ParallelismLimit::Fixed(limit) => builder.num_threads(limit.get()),
-            }
-            .build()?,
-        );
-        // Resolve Rayon's automatic count before limiting concurrent index builds.
+        // Resolve Rayon's automatic count before limiting concurrent MFT streaming and index builds.
         // Passing zero to for_each_concurrent would allow unlimited builds.
-        let parallel = pool.current_num_threads();
+        let parallel = pool.current_num_threads().max(1);
         tracing::info!(
             parallel,
-            "Syncing drives with parallel streaming reads and bounded indexing"
+            "Syncing drives with bounded streaming reads and indexing"
         );
         let snapshots = SyncMft::invoke(
             drives.values().filter_map(|(info, decision)| {
                 (*decision == SyncDecision::MftAndIndex).then_some(info)
             }),
+            parallel,
             self.console_pid,
             cancel.clone(),
         )?;

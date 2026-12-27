@@ -7,7 +7,7 @@ use figue::{self as args};
 
 #[derive(Facet, PartialEq, Debug, Arbitrary, Clone, Default)]
 pub struct SyncPlan {
-    /// Maximum concurrent index builds and shared indexing CPU workers (0: Rayon automatic). Drive reads remain parallel.
+    /// Maximum concurrent drive MFT reads, index builds, and shared indexing CPU workers (0: Rayon automatic).
     #[facet(args::named, default)]
     pub parallel: ParallelismLimit,
 

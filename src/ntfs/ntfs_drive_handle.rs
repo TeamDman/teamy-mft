@@ -18,7 +18,7 @@ impl NtfsDriveHandle {
     ///
     /// Returns an error if the device control call indicates the volume is not NTFS.
     pub fn try_new(drive_handle: Owned<HANDLE>) -> eyre::Result<Self> {
-        validate_ntfs_filesystem(*drive_handle)?;
+        let _volume_data = query_ntfs_volume_data(*drive_handle)?;
         Ok(NtfsDriveHandle {
             handle: drive_handle,
         })
@@ -28,6 +28,30 @@ impl NtfsDriveHandle {
         NtfsDriveHandle {
             handle: drive_handle,
         }
+    }
+
+    /// Query NTFS volume metadata (`FSCTL_GET_NTFS_VOLUME_DATA`) for this handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `FSCTL_GET_NTFS_VOLUME_DATA` fails or returns a truncated response.
+    pub fn query_volume_data(&self) -> eyre::Result<NTFS_VOLUME_DATA_BUFFER> {
+        query_ntfs_volume_data(*self.handle)
+    }
+
+    /// Query the valid byte length of `$MFT` (`MftValidDataLength`) for this volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if volume metadata cannot be queried or reports a negative length.
+    pub fn mft_valid_data_length(&self) -> eyre::Result<u64> {
+        let volume_data = self.query_volume_data()?;
+        u64::try_from(volume_data.MftValidDataLength).wrap_err_with(|| {
+            format!(
+                "NTFS volume reported negative MftValidDataLength ({})",
+                volume_data.MftValidDataLength
+            )
+        })
     }
 }
 impl TryFrom<Owned<HANDLE>> for NtfsDriveHandle {
@@ -50,12 +74,18 @@ impl AsRef<HANDLE> for NtfsDriveHandle {
     }
 }
 
-/// Validates that the specified drive is using NTFS filesystem
-fn validate_ntfs_filesystem(drive_handle: HANDLE) -> eyre::Result<()> {
+/// Query NTFS volume metadata (`FSCTL_GET_NTFS_VOLUME_DATA`) and validate the volume is NTFS.
+///
+/// # Errors
+///
+/// Returns an error if `FSCTL_GET_NTFS_VOLUME_DATA` fails or returns fewer bytes than
+/// `NTFS_VOLUME_DATA_BUFFER`.
+pub(crate) fn query_ntfs_volume_data(
+    drive_handle: HANDLE,
+) -> eyre::Result<NTFS_VOLUME_DATA_BUFFER> {
     let mut volume_data = NTFS_VOLUME_DATA_BUFFER::default();
     let mut bytes_returned = 0u32;
-    let buffer_size = u32::try_from(std::mem::size_of::<NTFS_VOLUME_DATA_BUFFER>())
-        .expect("NTFS_VOLUME_DATA_BUFFER fits in u32");
+    let buffer_size = u32::try_from(std::mem::size_of::<NTFS_VOLUME_DATA_BUFFER>())?;
 
     // SAFETY: DeviceIoControl requires valid pointers and buffer sizes. The provided struct
     // is stack-allocated, properly aligned, and `buffer_size` matches its size.
@@ -73,5 +103,11 @@ fn validate_ntfs_filesystem(drive_handle: HANDLE) -> eyre::Result<()> {
     };
     result.wrap_err(eyre!(
         "Drive does not appear to be using NTFS filesystem. FSCTL_GET_NTFS_VOLUME_DATA failed. MFT dumping is only supported on NTFS volumes."
-    ))
+    ))?;
+    eyre::ensure!(
+        usize::try_from(bytes_returned)? >= std::mem::size_of::<NTFS_VOLUME_DATA_BUFFER>(),
+        "Truncated NTFS volume data response: expected at least {} bytes, got {bytes_returned}",
+        std::mem::size_of::<NTFS_VOLUME_DATA_BUFFER>(),
+    );
+    Ok(volume_data)
 }

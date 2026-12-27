@@ -10,6 +10,7 @@ use itertools::Itertools;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use teamy_cancellation::CancellationScope;
 use tokio_stream::Stream;
 use tracing::info;
@@ -19,7 +20,7 @@ use tracing::info_span;
 pub struct SyncMft;
 
 impl SyncMft {
-    /// Sync MFT data from drives.
+    /// Sync MFT data from drives with concurrent streaming bounded by `parallel`.
     ///
     /// The caller selects artifact records after preflight.
     ///
@@ -28,6 +29,7 @@ impl SyncMft {
     /// Returns an error if elevation fails or if reading/writing MFT data fails.
     pub fn invoke<'a>(
         drive_infos: impl Iterator<Item = &'a DriveArtifactInfo> + Clone + 'a,
+        parallel: usize,
         console_pid: Option<u32>,
         cancel: CancellationScope,
     ) -> eyre::Result<impl Stream<Item = eyre::Result<DriveArtifactInfo>> + 'a> {
@@ -36,30 +38,78 @@ impl SyncMft {
             ensure_elevated(console_pid)?;
             enable_backup_privileges().wrap_err("Failed to enable backup privileges")?;
         }
+        let concurrency = Self::effective_concurrency(parallel, drive_count);
         info!(
-            "Found {} drives to sync MFT files for: {}",
             drive_count,
+            concurrency,
+            "Found {} drives to sync MFT files for (concurrency {}): {}",
+            drive_count,
+            concurrency,
             drive_infos.clone().map(|info| info.drive_letter).join(", ")
         );
-        Ok(stream::iter(drive_infos).map(move |drive_info| {
-            let cancel = cancel.clone();
-            async move {
-                let drive_info = drive_info.clone();
-                let parent = tracing::Span::current();
-                tokio::task::spawn_blocking(move || -> eyre::Result<DriveArtifactInfo> {
-                    let _parent = parent.enter();
-                    let _span = info_span!("stream_physical_mft_for_drive", drive = %drive_info.drive_letter).entered();
-                    Self::publish_snapshot(
-                        &drive_info.mft_path,
-                        &cancel,
-                        |writer| PhysicalMftReadRequest { drive_letter: drive_info.drive_letter }.execute(writer),
-                        |file| Ok(file.sync_all()?),
-                    )
-                        .wrap_err_with(|| format!("Failed streaming MFT for drive {}", drive_info.drive_letter))?;
-                    Ok(drive_info)
-                }).await.map_err(|error| eyre::eyre!("Failed joining MFT read task: {error}"))?
-            }
-        }).buffer_unordered(drive_count.max(1)))
+        Ok(Self::stream_drive_tasks(
+            drive_infos,
+            concurrency,
+            cancel,
+            |drive_info, cancel| {
+                let _span = info_span!(
+                    "stream_physical_mft_for_drive",
+                    drive = %drive_info.drive_letter
+                )
+                .entered();
+                Self::publish_snapshot(
+                    &drive_info.mft_path,
+                    &cancel,
+                    |writer| {
+                        PhysicalMftReadRequest {
+                            drive_letter: drive_info.drive_letter,
+                        }
+                        .execute(writer)
+                    },
+                    |file| Ok(file.sync_all()?),
+                )
+                .wrap_err_with(|| {
+                    format!("Failed streaming MFT for drive {}", drive_info.drive_letter)
+                })?;
+                Ok(drive_info)
+            },
+        ))
+    }
+
+    #[must_use]
+    fn effective_concurrency(parallel: usize, drive_count: usize) -> usize {
+        parallel.max(1).min(drive_count.max(1))
+    }
+
+    fn stream_drive_tasks<'a, F>(
+        drive_infos: impl Iterator<Item = &'a DriveArtifactInfo> + 'a,
+        concurrency: usize,
+        cancel: CancellationScope,
+        run_drive: F,
+    ) -> impl Stream<Item = eyre::Result<DriveArtifactInfo>> + 'a
+    where
+        F: Fn(DriveArtifactInfo, CancellationScope) -> eyre::Result<DriveArtifactInfo>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let run_drive = Arc::new(run_drive);
+        stream::iter(drive_infos)
+            .map(move |drive_info| {
+                let cancel = cancel.clone();
+                let run_drive = Arc::clone(&run_drive);
+                async move {
+                    let drive_info = drive_info.clone();
+                    let parent = tracing::Span::current();
+                    tokio::task::spawn_blocking(move || -> eyre::Result<DriveArtifactInfo> {
+                        let _parent = parent.enter();
+                        run_drive(drive_info, cancel)
+                    })
+                    .await
+                    .map_err(|error| eyre::eyre!("Failed joining MFT read task: {error}"))?
+                }
+            })
+            .buffer_unordered(concurrency.max(1))
     }
 
     pub(crate) fn publish_snapshot(
@@ -325,6 +375,67 @@ mod tests {
             assert!(flushed);
             assert_eq!(std::fs::read(&output)?, replacement);
             assert_eq!(std::fs::read_dir(temp.path())?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_drive_tasks_respects_parallel_concurrency_bound() -> eyre::Result<()> {
+        use crate::domain::DriveLetter;
+        use crate::machine::DriveArtifactInfoCollection;
+        use futures::StreamExt as _;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        for parallel in [1, 2] {
+            let temp = tempfile::tempdir()?;
+            let infos = DriveArtifactInfoCollection::resolve(
+                temp.path(),
+                [
+                    DriveLetter::C,
+                    DriveLetter::D,
+                    DriveLetter::E,
+                    DriveLetter::F,
+                ],
+            )?;
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let active_job = Arc::clone(&active);
+            let peak_job = Arc::clone(&peak);
+            let concurrency = SyncMft::effective_concurrency(parallel, infos.len());
+
+            let completed = CancellationToken::new()
+                .with_async_scope(|scope| async move {
+                    let mut stream = SyncMft::stream_drive_tasks(
+                        infos.values(),
+                        concurrency,
+                        scope,
+                        move |info, _cancel| {
+                            let current = active_job.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_job.fetch_max(current, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(30));
+                            active_job.fetch_sub(1, Ordering::SeqCst);
+                            Ok(info)
+                        },
+                    );
+                    let mut done = Vec::new();
+                    while let Some(item) = stream.next().await {
+                        done.push(item?);
+                    }
+                    eyre::Ok(done)
+                })
+                .await?;
+
+            assert_eq!(completed.len(), 4);
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+            assert!(
+                peak.load(Ordering::SeqCst) <= parallel,
+                "peak concurrent MFT tasks ({}) exceeded parallel limit ({parallel})",
+                peak.load(Ordering::SeqCst)
+            );
+            assert_eq!(peak.load(Ordering::SeqCst), parallel);
         }
         Ok(())
     }

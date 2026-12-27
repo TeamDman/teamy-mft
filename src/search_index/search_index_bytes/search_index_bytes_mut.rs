@@ -1,4 +1,5 @@
 use super::SearchIndexSerializationTables;
+use super::StagedTempFileGuard;
 use crate::search_index::IndexState;
 use crate::search_index::SearchIndexHeader;
 use crate::search_index::SearchIndexPathRow;
@@ -170,9 +171,6 @@ impl SearchIndexBytesMut {
         output_path: &Path,
         cancel: Option<&CancellationScope>,
     ) -> eyre::Result<()> {
-        let mut temp_path = output_path.as_os_str().to_os_string();
-        temp_path.push(".tmp");
-        let temp_path = std::path::PathBuf::from(temp_path);
         let row_count = self.rows.len();
         let bytes = {
             let _span = info_span!(
@@ -184,13 +182,7 @@ impl SearchIndexBytesMut {
             self.serialize(cancel)?
         };
 
-        let file = std::fs::File::create(&temp_path).wrap_err_with(|| {
-            format!(
-                "Failed creating temporary search index file {}",
-                temp_path.display()
-            )
-        })?;
-        let staged = (|| {
+        Self::stage_and_rename(output_path, |file| {
             let mut writer = std::io::BufWriter::new(file);
             if let Some(cancel) = cancel {
                 CancellableWriter::new(&mut writer, cancel).write_all(&bytes)?;
@@ -203,12 +195,28 @@ impl SearchIndexBytesMut {
             if let Some(cancel) = cancel {
                 cancel.bail_if_cancelled()?;
             }
-            eyre::Ok(())
-        })();
-        if staged.is_err() && cancel.is_some_and(|cancel| cancel.bail_if_cancelled().is_err()) {
-            let _ = std::fs::remove_file(&temp_path);
-        }
-        staged?;
+            Ok(())
+        })
+    }
+
+    fn stage_and_rename(
+        output_path: &Path,
+        stage: impl FnOnce(std::fs::File) -> eyre::Result<()>,
+    ) -> eyre::Result<()> {
+        let mut temp_path = output_path.as_os_str().to_os_string();
+        temp_path.push(".tmp");
+        let temp_path = std::path::PathBuf::from(temp_path);
+
+        let file = std::fs::File::create(&temp_path).wrap_err_with(|| {
+            format!(
+                "Failed creating temporary search index file {}",
+                temp_path.display()
+            )
+        })?;
+        // Guard is created after the temporary file exists; `stage` owns `file` so its
+        // handle is closed before either `rename` or drop cleanup runs on Windows.
+        let temp_guard = StagedTempFileGuard::new(&temp_path);
+        stage(file)?;
 
         std::fs::rename(&temp_path, output_path).wrap_err_with(|| {
             format!(
@@ -217,7 +225,129 @@ impl SearchIndexBytesMut {
                 output_path.display()
             )
         })?;
+        temp_guard.disarm();
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SearchIndexBytesMut;
+    use crate::cancellation::CancellationToken;
+    use crate::domain::DriveLetter;
+    use crate::search_index::SearchIndexHeader;
+    use crate::search_index::search_index_bytes::SearchIndexBytes;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use uom::si::information::byte;
+    use uom::si::usize::Information;
+
+    fn temp_sibling(path: &std::path::Path) -> PathBuf {
+        let mut temp = path.as_os_str().to_os_string();
+        temp.push(".tmp");
+        PathBuf::from(temp)
+    }
+
+    #[test]
+    fn write_to_path_removes_temp_file_when_rename_fails() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output_dir = dir.path().join("C.mft_search_index");
+        std::fs::create_dir(&output_dir)?;
+        let temp_path = temp_sibling(&output_dir);
+
+        let builder = SearchIndexBytesMut::new(SearchIndexHeader::new(
+            DriveLetter::C,
+            Information::new::<byte>(0),
+            0,
+        ));
+        let error = builder
+            .write_to_path(&output_dir)
+            .expect_err("renaming temp file over an existing directory must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed atomically renaming search index file")
+        );
+        assert!(
+            !temp_path.exists(),
+            "temporary file {} must be cleaned up when rename fails",
+            temp_path.display()
+        );
+        assert!(output_dir.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn stage_and_rename_removes_temp_file_on_non_cancellation_write_error() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output_path = dir.path().join("C.mft_search_index");
+        std::fs::write(&output_path, b"existing index")?;
+        let temp_path = temp_sibling(&output_path);
+
+        let mut observed_temp = false;
+        let error = SearchIndexBytesMut::stage_and_rename(&output_path, |mut file| {
+            file.write_all(b"partial index bytes")?;
+            observed_temp = temp_path.exists();
+            Err(eyre::eyre!("simulated disk full while writing index"))
+        })
+        .expect_err("staging write error must fail publication");
+
+        assert!(observed_temp);
+        assert!(error.to_string().contains("simulated disk full"));
+        assert!(
+            !temp_path.exists(),
+            "temporary file {} must be cleaned up on non-cancellation write errors",
+            temp_path.display()
+        );
+        assert_eq!(std::fs::read(&output_path)?, b"existing index");
+        Ok(())
+    }
+
+    #[test]
+    fn write_to_path_with_cancel_removes_temp_file_when_cancelled() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output_path = dir.path().join("C.mft_search_index");
+        let temp_path = temp_sibling(&output_path);
+        let token = CancellationToken::new();
+
+        let error = token
+            .with_scope(|scope| {
+                SearchIndexBytesMut::stage_and_rename(&output_path, |mut file| {
+                    file.write_all(b"partial cancelled index")?;
+                    token.request_cancel("cancelled mid-write");
+                    scope.bail_if_cancelled()?;
+                    Ok(())
+                })
+            })
+            .expect_err("cancelled staging must fail");
+
+        assert!(error.to_string().contains("cancelled mid-write"));
+        assert!(!temp_path.exists());
+        assert!(!output_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn write_to_path_publishes_index_and_leaves_no_temp_file() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output_path = dir.path().join("C.mft_search_index");
+        let temp_path = temp_sibling(&output_path);
+
+        SearchIndexBytesMut::new(SearchIndexHeader::new(
+            DriveLetter::C,
+            Information::new::<byte>(4096),
+            0,
+        ))
+        .write_to_path(&output_path)?;
+
+        assert!(output_path.is_file());
+        assert!(!temp_path.exists());
+        let bytes = std::fs::read(&output_path)?;
+        assert_eq!(
+            SearchIndexBytes::new(&bytes).header()?.drive_letter,
+            DriveLetter::C
+        );
         Ok(())
     }
 }

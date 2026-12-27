@@ -5,6 +5,7 @@ use crate::mft::mft_record_number::MftRecordNumber;
 use crate::mft::mft_record_size::MftRecordSize;
 use crate::ntfs::ntfs_boot_sector::NtfsBootSector;
 use crate::ntfs::ntfs_drive_handle::NtfsDriveHandle;
+use crate::ntfs::ntfs_drive_handle::query_ntfs_volume_data;
 use crate::read::logical_read_plan::LogicalFileSegmentKind;
 use crate::read::logical_read_plan::LogicalReadPlan;
 use crate::read::physical_read_plan::PhysicalReadPlan;
@@ -23,6 +24,26 @@ use tracing::instrument;
 use uom::si::information::byte;
 use uom::si::information::mebibyte;
 use uom::si::usize::Information;
+
+/// Query the live NTFS `$MFT` valid byte length (`MftValidDataLength`) for `drive_letter`
+/// using `FSCTL_GET_NTFS_VOLUME_DATA`.
+///
+/// # Errors
+///
+/// Returns an error if the volume handle cannot be opened, the drive is not NTFS,
+/// or `MftValidDataLength` is negative.
+pub fn query_mft_size_bytes(drive_letter: DriveLetter) -> eyre::Result<u64> {
+    let handle = get_read_only_drive_handle(drive_letter)
+        .wrap_err_with(|| format!("Failed to open volume handle for drive {drive_letter}"))?;
+    let volume_data = query_ntfs_volume_data(*handle)
+        .wrap_err_with(|| format!("Failed querying NTFS volume data for drive {drive_letter}"))?;
+    u64::try_from(volume_data.MftValidDataLength).wrap_err_with(|| {
+        format!(
+            "NTFS volume {drive_letter} reported negative MftValidDataLength ({})",
+            volume_data.MftValidDataLength
+        )
+    })
+}
 
 /// A request to read a drive's physical `$MFT` stream.
 #[derive(Debug)]

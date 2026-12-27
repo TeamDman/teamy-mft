@@ -29,6 +29,7 @@ mod search_index_row_iter;
 mod search_index_serialization_tables;
 mod search_index_terminal_record;
 mod segment_byte_span;
+mod staged_temp_file_guard;
 
 pub use cached_search_index_layout::CachedSearchIndexLayout;
 use extension_byte_span::ExtensionByteSpan;
@@ -48,6 +49,7 @@ pub use search_index_row_iter::SearchIndexRowIter;
 use search_index_serialization_tables::SearchIndexSerializationTables;
 use search_index_terminal_record::SearchIndexTerminalRecord;
 use segment_byte_span::SegmentByteSpan;
+use staged_temp_file_guard::StagedTempFileGuard;
 
 const SEARCH_INDEX_BODY_PREFIX_LEN: usize = 14 * 4;
 const SEARCH_INDEX_SEGMENT_LEN_PREFIX: usize = 4 + 4;

@@ -21,6 +21,7 @@ pub mod path_resolve;
 mod physical_mft_read_request;
 
 pub use physical_mft_read_request::PhysicalMftReadRequest;
+pub use physical_mft_read_request::query_mft_size_bytes;
 
 /// 100-nanosecond intervals between 1601-01-01T00:00:00Z and 1970-01-01T00:00:00Z.
 const WINDOWS_TO_UNIX_EPOCH_100NS: i128 = 116_444_736_000_000_000;
