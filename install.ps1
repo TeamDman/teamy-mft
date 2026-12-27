@@ -47,7 +47,6 @@ if ($Sign -or $SignedUpgradeService) {
     }
 
     $installedCliExe = (Get-Command teamy-mft -ErrorAction Stop).Source
-    $preSignSha256 = (Get-FileHash -Algorithm SHA256 -Path $installedCliExe).Hash.ToLowerInvariant()
 
     if ($SignedUpgradeService) {
         $manifestOut = if ($ManifestPath) {
@@ -66,9 +65,11 @@ if ($Sign -or $SignedUpgradeService) {
         $appVersion = $versionMatch.Groups[1].Value
 
         & $brokerCmd.Source sign `
-            --artifact $installedCliExe `
-            --expected-sha256 $preSignSha256 `
+            $installedCliExe `
             --tier privileged-service-update `
+            --target-app $serviceName `
+            --purpose "Sign teamy-mft-daemon update $appVersion ($gitRevision)" `
+            --requesting-app teamy-mft-install `
             --target-service $serviceName `
             --app-version $appVersion `
             --git-revision $gitRevision `
@@ -88,10 +89,11 @@ if ($Sign -or $SignedUpgradeService) {
     }
 
     & $brokerCmd.Source sign `
-        --artifact $installedCliExe `
-        --expected-sha256 $preSignSha256 `
+        $installedCliExe `
         --tier app-code-signing `
-        --target-app teamy-mft
+        --target-app teamy-mft `
+        --purpose "Sign teamy-mft CLI binary" `
+        --requesting-app teamy-mft-install
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
