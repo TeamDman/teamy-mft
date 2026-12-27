@@ -1,3 +1,4 @@
+use crate::machine::update::sha256::sha256_bytes;
 use crate::machine::update::sha256::sha256_bytes_raw;
 use eyre::WrapErr;
 use std::ffi::c_void;
@@ -29,8 +30,20 @@ const P256_RAW_SIGNATURE_LEN: usize = 64;
 /// Returns an error if Base64 decoding, ASN.1 SPKI decoding, CNG key import, or
 /// ECDSA P-256 algorithm/key-size validation fails.
 pub fn validate_p256_spki_b64(spki_b64: &str) -> eyre::Result<()> {
-    let _key = import_p256_spki_b64(spki_b64)?;
+    let (_key, _der) = import_p256_spki_b64(spki_b64)?;
     Ok(())
+}
+
+/// Validate `spki_b64` via Windows CNG as an ECDSA P-256 X.509 DER `SubjectPublicKeyInfo`
+/// and return the lowercase 64-character SHA-256 hex fingerprint of the decoded DER bytes.
+///
+/// # Errors
+///
+/// Returns an error if Base64 decoding, ASN.1 SPKI decoding, CNG key import,
+/// ECDSA P-256 algorithm/key-size validation, or SHA-256 hashing fails.
+pub fn p256_spki_sha256_hex(spki_b64: &str) -> eyre::Result<String> {
+    let (_key, der) = import_p256_spki_b64(spki_b64)?;
+    sha256_bytes(&der)
 }
 
 /// Verify a Phase 4 hardware co-signature (Base64-encoded raw 64-byte IEEE P1363 `r || s`
@@ -45,7 +58,7 @@ pub fn verify_phone_cosignature(
     payload: &[u8],
     signature_b64: &str,
 ) -> eyre::Result<()> {
-    let key = import_p256_spki_b64(spki_b64)?;
+    let (key, _der) = import_p256_spki_b64(spki_b64)?;
     let sig_bytes =
         decode_base64(signature_b64).wrap_err("Failed Base64-decoding phone co-signature")?;
     let raw_signature = normalize_ecdsa_p256_signature(&sig_bytes)?;
@@ -59,7 +72,7 @@ pub fn verify_phone_cosignature(
     Ok(())
 }
 
-fn import_p256_spki_b64(spki_b64: &str) -> eyre::Result<Owned<BCRYPT_KEY_HANDLE>> {
+fn import_p256_spki_b64(spki_b64: &str) -> eyre::Result<(Owned<BCRYPT_KEY_HANDLE>, Vec<u8>)> {
     let der =
         decode_base64(spki_b64).wrap_err("Failed Base64-decoding phone_cosigner_p256_spki_b64")?;
     eyre::ensure!(
@@ -121,7 +134,7 @@ fn import_p256_spki_b64(spki_b64: &str) -> eyre::Result<Owned<BCRYPT_KEY_HANDLE>
     let key = unsafe { Owned::new(key_raw) };
 
     verify_is_ecdsa_p256_key(*key)?;
-    Ok(key)
+    Ok((key, der))
 }
 
 fn verify_is_ecdsa_p256_key(key: BCRYPT_KEY_HANDLE) -> eyre::Result<()> {
@@ -317,8 +330,11 @@ fn parse_der_integer_32(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::decode_base64;
+    use super::p256_spki_sha256_hex;
     use super::validate_p256_spki_b64;
     use super::verify_phone_cosignature;
+    use crate::machine::update::sha256::sha256_bytes;
     use crate::machine::update::sha256::sha256_bytes_raw;
     use windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE;
     use windows::Win32::Security::Cryptography::BCRYPT_ECCKEY_BLOB;
@@ -500,6 +516,37 @@ pub(crate) mod tests {
 
         let _ = validate_p256_spki_b64("not-a-valid-spki")
             .expect_err("invalid SPKI must fail validation");
+        Ok(())
+    }
+
+    #[test]
+    fn p256_spki_sha256_hex_hashes_validated_der_bytes_and_rejects_invalid_spki() -> eyre::Result<()>
+    {
+        let (_key, spki_b64) = generate_ephemeral_p256_key()?;
+        let der = decode_base64(&spki_b64)?;
+        let expected = sha256_bytes(&der)?;
+
+        let fingerprint = p256_spki_sha256_hex(&spki_b64)?;
+        assert_eq!(fingerprint.len(), 64);
+        assert!(
+            fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        );
+        assert_eq!(fingerprint, expected);
+
+        let padded = format!("  {spki_b64}\r\n");
+        assert_eq!(p256_spki_sha256_hex(&padded)?, expected);
+
+        let (_other_key, other_spki_b64) = generate_ephemeral_p256_key()?;
+        assert_ne!(p256_spki_sha256_hex(&other_spki_b64)?, expected);
+
+        let _ = p256_spki_sha256_hex("").expect_err("empty SPKI must fail fingerprint calculation");
+        let _ = p256_spki_sha256_hex("not-valid-base64!!!")
+            .expect_err("malformed Base64 must fail fingerprint calculation");
+        let non_spki_b64 = encode_base64(b"definitely-not-an-x509-spki")?;
+        let _ = p256_spki_sha256_hex(&non_spki_b64)
+            .expect_err("non-SPKI DER bytes must fail fingerprint calculation");
         Ok(())
     }
 }

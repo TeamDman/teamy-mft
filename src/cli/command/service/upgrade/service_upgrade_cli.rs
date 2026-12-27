@@ -23,6 +23,9 @@ use crate::machine::service::update_windows_service;
 use crate::machine::service::wait_for_stopped;
 use crate::machine::update::SignedUpdateManifest;
 use crate::machine::update::SignedUpdatePolicy;
+use crate::machine::update::phone_cosignature::p256_spki_sha256_hex;
+use crate::machine::update::phone_cosignature::validate_p256_spki_b64;
+use crate::machine::update::sha256::normalize_sha256_hex;
 use crate::windows_utils::elevation::ensure_elevated;
 use arbitrary::Arbitrary;
 use eyre::WrapErr;
@@ -49,6 +52,14 @@ pub struct ServiceUpgradeArgs {
     #[facet(args::named, default)]
     pub candidate: Option<String>,
 
+    /// Inline Base64-encoded Phase 4 ECDSA P-256 phone co-signature (only valid with `--signed`)
+    #[facet(args::named, default)]
+    pub phone_cosignature: Option<String>,
+
+    /// Path to a text file containing the Base64-encoded Phase 4 ECDSA P-256 phone co-signature (only valid with `--signed`)
+    #[facet(args::named, default)]
+    pub phone_cosignature_file: Option<String>,
+
     /// Pin the authorized Tier 1 Authenticode signer certificate SHA-256 thumbprint (64 hex chars) in `machine_config.json` (elevated)
     #[facet(args::named, default)]
     pub pin_signer_sha256: Option<String>,
@@ -56,6 +67,14 @@ pub struct ServiceUpgradeArgs {
     /// Clear any pinned signed-update policy from `machine_config.json` (elevated)
     #[facet(args::named, default)]
     pub clear_pinned_signer: bool,
+
+    /// Pin a Phase 4 hardware phone co-signer ECDSA P-256 public key (Base64 X.509 DER SPKI) in `machine_config.json` (elevated)
+    #[facet(args::named, default)]
+    pub pin_phone_cosigner_spki: Option<String>,
+
+    /// Clear any pinned Phase 4 phone co-signer from `machine_config.json` while preserving the Tier 1 Authenticode pin (elevated break-glass recovery)
+    #[facet(args::named, default)]
+    pub clear_phone_cosigner: bool,
 }
 
 impl ServiceUpgradeArgs {
@@ -64,17 +83,38 @@ impl ServiceUpgradeArgs {
     /// # Errors
     ///
     /// Returns an error if mutually exclusive flags are combined, `--signed` is missing
-    /// `--manifest`, `--manifest`/`--candidate` are supplied without `--signed`, or
-    /// `--pin-signer-sha256` is not a valid 64-character hex SHA-256 thumbprint.
-    pub fn validate(&self) -> eyre::Result<Option<SignedUpdatePolicy>> {
+    /// `--manifest`, `--signed`-only flags are supplied without `--signed`, elevated policy
+    /// flags are supplied with `--signed`, `--pin-signer-sha256` is not a valid 64-character
+    /// hex SHA-256 thumbprint, or `--pin-phone-cosigner-spki` is not a valid CNG-importable
+    /// ECDSA P-256 X.509 DER SPKI.
+    pub fn validate(&self) -> eyre::Result<()> {
         eyre::ensure!(
             !(self.pin_signer_sha256.is_some() && self.clear_pinned_signer),
             "`--pin-signer-sha256` and `--clear-pinned-signer` cannot be used together"
         );
+        eyre::ensure!(
+            !(self.pin_phone_cosigner_spki.is_some() && self.clear_phone_cosigner),
+            "`--pin-phone-cosigner-spki` and `--clear-phone-cosigner` cannot be used together"
+        );
+        eyre::ensure!(
+            !(self.pin_phone_cosigner_spki.is_some() && self.clear_pinned_signer),
+            "`--pin-phone-cosigner-spki` and `--clear-pinned-signer` cannot be used together"
+        );
+        eyre::ensure!(
+            !(self.clear_phone_cosigner && self.clear_pinned_signer),
+            "`--clear-phone-cosigner` and `--clear-pinned-signer` cannot be used together"
+        );
+        eyre::ensure!(
+            !(self.phone_cosignature.is_some() && self.phone_cosignature_file.is_some()),
+            "`--phone-cosignature` and `--phone-cosignature-file` cannot be used together"
+        );
         if self.signed {
             eyre::ensure!(
-                self.pin_signer_sha256.is_none() && !self.clear_pinned_signer,
-                "`--pin-signer-sha256` and `--clear-pinned-signer` require elevated `teamy-mft service upgrade` without `--signed`"
+                self.pin_signer_sha256.is_none()
+                    && !self.clear_pinned_signer
+                    && self.pin_phone_cosigner_spki.is_none()
+                    && !self.clear_phone_cosigner,
+                "`--pin-signer-sha256`, `--clear-pinned-signer`, `--pin-phone-cosigner-spki`, and `--clear-phone-cosigner` require elevated `teamy-mft service upgrade` without `--signed`"
             );
             eyre::ensure!(
                 self.manifest
@@ -82,16 +122,124 @@ impl ServiceUpgradeArgs {
                     .is_some_and(|path| !path.trim().is_empty()),
                 "`--signed` requires `--manifest <PATH>`"
             );
-            return Ok(None);
+            if let Some(inline_cosig) = &self.phone_cosignature {
+                eyre::ensure!(
+                    !inline_cosig.trim().is_empty(),
+                    "`--phone-cosignature` must not be empty"
+                );
+            }
+            if let Some(cosig_path) = &self.phone_cosignature_file {
+                eyre::ensure!(
+                    !cosig_path.trim().is_empty(),
+                    "`--phone-cosignature-file` must not be empty"
+                );
+            }
+            return Ok(());
         }
         eyre::ensure!(
             self.manifest.is_none() && self.candidate.is_none(),
             "`--manifest` and `--candidate` are only valid together with `--signed`"
         );
-        self.pin_signer_sha256
-            .as_deref()
-            .map(SignedUpdatePolicy::new)
-            .transpose()
+        eyre::ensure!(
+            self.phone_cosignature.is_none() && self.phone_cosignature_file.is_none(),
+            "`--phone-cosignature` and `--phone-cosignature-file` are only valid together with `--signed`"
+        );
+        if let Some(thumbprint) = &self.pin_signer_sha256 {
+            let _ = normalize_sha256_hex(thumbprint)?;
+        }
+        if let Some(spki_b64) = &self.pin_phone_cosigner_spki {
+            validate_p256_spki_b64(spki_b64)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve the optional Phase 4 phone co-signature from `--phone-cosignature`
+    /// or `--phone-cosignature-file` (trimmed and non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if both flags are set, the file cannot be read, or the co-signature
+    /// value is empty after trimming.
+    pub fn resolve_phone_cosignature(&self) -> eyre::Result<Option<String>> {
+        eyre::ensure!(
+            !(self.phone_cosignature.is_some() && self.phone_cosignature_file.is_some()),
+            "`--phone-cosignature` and `--phone-cosignature-file` cannot be used together"
+        );
+        if let Some(inline) = &self.phone_cosignature {
+            let trimmed = inline.trim();
+            eyre::ensure!(
+                !trimmed.is_empty(),
+                "`--phone-cosignature` must not be empty"
+            );
+            return Ok(Some(trimmed.to_owned()));
+        }
+        if let Some(path) = &self.phone_cosignature_file {
+            let path_trimmed = path.trim();
+            eyre::ensure!(
+                !path_trimmed.is_empty(),
+                "`--phone-cosignature-file` must not be empty"
+            );
+            let content = std::fs::read_to_string(path_trimmed).wrap_err_with(|| {
+                format!("Failed reading phone co-signature file {path_trimmed}")
+            })?;
+            let trimmed = content.trim_start_matches('\u{feff}').trim();
+            eyre::ensure!(
+                !trimmed.is_empty(),
+                "Phone co-signature file {path_trimmed} is empty"
+            );
+            return Ok(Some(trimmed.to_owned()));
+        }
+        Ok(None)
+    }
+
+    /// Apply validated elevated signed-update policy mutations to an existing optional policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CLI flags are invalid, or if `--pin-phone-cosigner-spki` is passed
+    /// without `--pin-signer-sha256` when no Tier 1 Authenticode policy exists yet.
+    pub fn apply_policy_update(
+        &self,
+        current: &mut Option<SignedUpdatePolicy>,
+    ) -> eyre::Result<()> {
+        self.validate()?;
+        eyre::ensure!(
+            !self.signed,
+            "Cannot apply elevated policy updates in `--signed` mode"
+        );
+        if self.clear_pinned_signer {
+            *current = None;
+            return Ok(());
+        }
+        if let Some(signer_sha256) = &self.pin_signer_sha256 {
+            let normalized = normalize_sha256_hex(signer_sha256)?;
+            match current {
+                Some(policy) => {
+                    policy.pinned_signer_sha256 = normalized;
+                }
+                None => {
+                    *current = Some(SignedUpdatePolicy::new(&normalized)?);
+                }
+            }
+        }
+        if let Some(spki_b64) = &self.pin_phone_cosigner_spki {
+            validate_p256_spki_b64(spki_b64)?;
+            let Some(policy) = current.as_mut() else {
+                eyre::bail!(
+                    "Cannot pin a phone co-signer without a Tier 1 Authenticode signer policy in {}. Pass `--pin-signer-sha256 <HEX>` together with `--pin-phone-cosigner-spki <BASE64_SPKI>`, or pin the Tier 1 signer first.",
+                    machine_config_path().display()
+                );
+            };
+            policy.phone_cosigner_p256_spki_b64 = Some(spki_b64.trim().to_owned());
+        } else if self.clear_phone_cosigner
+            && let Some(policy) = current.as_mut()
+        {
+            policy.phone_cosigner_p256_spki_b64 = None;
+        }
+        if let Some(policy) = current.as_ref() {
+            policy.validate()?;
+        }
+        Ok(())
     }
 
     /// Replace the privileged daemon binary and update its SCM registration, or perform
@@ -108,15 +256,17 @@ impl ServiceUpgradeArgs {
         cancellation_scope: &CancellationScope,
     ) -> eyre::Result<()> {
         cancellation_scope.bail_if_cancelled()?;
-        let new_policy = self.validate()?;
+        self.validate()?;
         if self.signed {
             let manifest_path = self
                 .manifest
                 .as_deref()
                 .ok_or_else(|| eyre::eyre!("`--signed` requires `--manifest <PATH>`"))?;
+            let phone_cosignature_b64 = self.resolve_phone_cosignature()?;
             return invoke_signed_upgrade(
                 manifest_path,
                 self.candidate.as_deref(),
+                phone_cosignature_b64,
                 cancellation_scope,
             );
         }
@@ -125,6 +275,7 @@ impl ServiceUpgradeArgs {
         ensure_elevated(console_pid)?;
 
         let mut config = MachineConfig::load()?;
+        self.apply_policy_update(&mut config.signed_update_policy)?;
         let current_exe = std::env::current_exe()?;
         reject_development_target_exe(&current_exe)?;
 
@@ -174,12 +325,6 @@ impl ServiceUpgradeArgs {
             &config.service_name,
         )?;
 
-        if let Some(policy) = new_policy {
-            config.signed_update_policy = Some(policy);
-        } else if self.clear_pinned_signer {
-            config.signed_update_policy = None;
-        }
-
         save_machine_config(&config)?;
         allow_machine_config_reads(&machine_root, &machine_config_path(), &config.owner_sid)?;
 
@@ -189,6 +334,17 @@ impl ServiceUpgradeArgs {
 
         let mut stdout = std::io::stdout().lock();
         let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
+        self.write_elevated_upgrade_summary(&mut writer, &config, was_running)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn write_elevated_upgrade_summary(
+        &self,
+        writer: &mut impl Write,
+        config: &MachineConfig,
+        was_running: bool,
+    ) -> eyre::Result<()> {
         writeln!(
             writer,
             "Upgraded privileged daemon binary at {}",
@@ -202,8 +358,29 @@ impl ServiceUpgradeArgs {
                     policy.pinned_signer_sha256
                 )?;
             }
+            if self.pin_phone_cosigner_spki.is_some()
+                && let Some(spki_b64) = &policy.phone_cosigner_p256_spki_b64
+            {
+                let fingerprint = p256_spki_sha256_hex(spki_b64)?;
+                writeln!(
+                    writer,
+                    "Pinned signed-update phone co-signer SHA-256: {fingerprint}"
+                )?;
+            }
+            if self.clear_phone_cosigner {
+                writeln!(
+                    writer,
+                    "Cleared pinned phone co-signer (Tier 1 signer SHA-256 remains pinned: {})",
+                    policy.pinned_signer_sha256
+                )?;
+            }
         } else if self.clear_pinned_signer {
             writeln!(writer, "Cleared pinned signed-update policy")?;
+        } else if self.clear_phone_cosigner {
+            writeln!(
+                writer,
+                "Cleared pinned phone co-signer (no signed-update policy configured)"
+            )?;
         }
         writeln!(
             writer,
@@ -211,7 +388,6 @@ impl ServiceUpgradeArgs {
             config.service_name,
             if was_running { " and restarted it" } else { "" }
         )?;
-        writer.flush()?;
         Ok(())
     }
 }
@@ -219,6 +395,7 @@ impl ServiceUpgradeArgs {
 fn invoke_signed_upgrade(
     manifest_path: &str,
     candidate_override: Option<&str>,
+    phone_cosignature_b64: Option<String>,
     cancellation_scope: &CancellationScope,
 ) -> eyre::Result<()> {
     cancellation_scope.bail_if_cancelled()?;
@@ -243,18 +420,25 @@ fn invoke_signed_upgrade(
     };
 
     let config = MachineConfig::load()?;
-    eyre::ensure!(
-        config.signed_update_policy.is_some(),
-        "Signed self-updates are not enabled in {}. Run elevated `teamy-mft service upgrade --pin-signer-sha256 <HEX>` first.",
-        machine_config_path().display()
-    );
+    let Some(policy) = &config.signed_update_policy else {
+        eyre::bail!(
+            "Signed self-updates are not enabled in {}. Run elevated `teamy-mft service upgrade --pin-signer-sha256 <HEX>` first.",
+            machine_config_path().display()
+        );
+    };
+    if policy.phone_cosigner_p256_spki_b64.is_some() && phone_cosignature_b64.is_none() {
+        eyre::bail!(
+            "Signed update policy in {} requires a Phase 4 phone co-signature. Pass `--phone-cosignature <BASE64>` or `--phone-cosignature-file <PATH>` (or run `./install.ps1 -SignedUpgradeService -PhoneCosign`).",
+            machine_config_path().display()
+        );
+    }
 
     start_service_if_needed(&config.service_name)?;
 
     let request = ApplySignedUpdateRequest {
         candidate_exe_path: candidate_path.display().to_string(),
         manifest: manifest.clone(),
-        phone_cosignature_b64: None,
+        phone_cosignature_b64,
     };
 
     let (logs_tx, logs_rx) = vox::channel::<DaemonLogWireEvent>();
@@ -314,6 +498,10 @@ mod tests {
     use crate::cli::command::Command;
     use crate::cli::command::service::ServiceArgs;
     use crate::cli::command::service::ServiceCommand;
+    use crate::machine::MachineConfig;
+    use crate::machine::update::SignedUpdatePolicy;
+    use crate::machine::update::phone_cosignature::p256_spki_sha256_hex;
+    use crate::machine::update::phone_cosignature::tests::generate_p256_spki_and_der_signature;
     use figue::ToArgs;
 
     #[test]
@@ -339,6 +527,8 @@ mod tests {
 
     #[test]
     fn service_upgrade_parses_signed_and_policy_flags() -> eyre::Result<()> {
+        let (spki_b64, cosig_b64) = generate_p256_spki_and_der_signature(b"cli-test-payload")?;
+
         let signed: Cli = figue::from_slice(&[
             "service",
             "upgrade",
@@ -347,6 +537,8 @@ mod tests {
             r"C:\Temp\update.manifest.json",
             "--candidate",
             r"C:\Temp\teamy-mft.exe",
+            "--phone-cosignature",
+            &cosig_b64,
         ])
         .unwrap();
         let Command::Service(ServiceArgs {
@@ -364,27 +556,61 @@ mod tests {
             signed_args.candidate.as_deref(),
             Some(r"C:\Temp\teamy-mft.exe")
         );
+        assert_eq!(
+            signed_args.phone_cosignature.as_deref(),
+            Some(cosig_b64.as_str())
+        );
         signed_args.validate()?;
+        assert_eq!(signed_args.resolve_phone_cosignature()?, Some(cosig_b64));
 
         let thumb = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
-        let pinned: Cli =
-            figue::from_slice(&["service", "upgrade", "--pin-signer-sha256", thumb]).unwrap();
+        let pinned: Cli = figue::from_slice(&[
+            "service",
+            "upgrade",
+            "--pin-signer-sha256",
+            thumb,
+            "--pin-phone-cosigner-spki",
+            &spki_b64,
+        ])
+        .unwrap();
         let Command::Service(ServiceArgs {
             command: ServiceCommand::Upgrade(pinned_args),
         }) = pinned.command
         else {
             panic!("expected service upgrade command");
         };
-        let policy = pinned_args
-            .validate()?
-            .expect("pin-signer-sha256 should build a normalized policy");
+        pinned_args.validate()?;
+        let mut policy = None;
+        pinned_args.apply_policy_update(&mut policy)?;
+        let policy = policy.expect("pinning flags should build a normalized policy");
         assert_eq!(policy.pinned_signer_sha256, thumb.to_ascii_lowercase());
+        assert_eq!(
+            policy.phone_cosigner_p256_spki_b64.as_deref(),
+            Some(spki_b64.as_str())
+        );
+
+        let cleared_phone: Cli =
+            figue::from_slice(&["service", "upgrade", "--clear-phone-cosigner"]).unwrap();
+        let Command::Service(ServiceArgs {
+            command: ServiceCommand::Upgrade(clear_phone_args),
+        }) = cleared_phone.command
+        else {
+            panic!("expected service upgrade command");
+        };
+        assert!(clear_phone_args.clear_phone_cosigner);
+        let mut policy = Some(policy);
+        clear_phone_args.apply_policy_update(&mut policy)?;
+        let policy = policy.expect("clearing phone co-signer must preserve Tier 1 signer pin");
+        assert_eq!(policy.pinned_signer_sha256, thumb.to_ascii_lowercase());
+        assert_eq!(policy.phone_cosigner_p256_spki_b64, None);
 
         Ok(())
     }
 
     #[test]
-    fn service_upgrade_rejects_invalid_flag_combinations() {
+    fn service_upgrade_rejects_invalid_flag_combinations() -> eyre::Result<()> {
+        let (_valid_spki, valid_cosig) = generate_p256_spki_and_der_signature(b"conflict-test")?;
+
         let _ = ServiceUpgradeArgs {
             signed: true,
             ..ServiceUpgradeArgs::default()
@@ -410,5 +636,247 @@ mod tests {
         }
         .validate()
         .expect_err("malformed SHA-256 thumbprint must fail before elevation");
+
+        // Co-signature input boundary rules.
+        let _ = ServiceUpgradeArgs {
+            phone_cosignature: Some(valid_cosig.clone()),
+            ..ServiceUpgradeArgs::default()
+        }
+        .validate()
+        .expect_err("--phone-cosignature without --signed must fail");
+        let _ = ServiceUpgradeArgs {
+            phone_cosignature_file: Some(String::from("cosig.txt")),
+            ..ServiceUpgradeArgs::default()
+        }
+        .validate()
+        .expect_err("--phone-cosignature-file without --signed must fail");
+        let _ = ServiceUpgradeArgs {
+            signed: true,
+            manifest: Some(String::from("manifest.json")),
+            phone_cosignature: Some(valid_cosig),
+            phone_cosignature_file: Some(String::from("cosig.txt")),
+            ..ServiceUpgradeArgs::default()
+        }
+        .validate()
+        .expect_err("--phone-cosignature and --phone-cosignature-file together must fail");
+        let _ = ServiceUpgradeArgs {
+            signed: true,
+            manifest: Some(String::from("manifest.json")),
+            phone_cosignature: Some(String::from("   ")),
+            ..ServiceUpgradeArgs::default()
+        }
+        .validate()
+        .expect_err("whitespace-only --phone-cosignature must fail");
+        let _ = ServiceUpgradeArgs {
+            signed: true,
+            manifest: Some(String::from("manifest.json")),
+            phone_cosignature_file: Some(String::from("   ")),
+            ..ServiceUpgradeArgs::default()
+        }
+        .validate()
+        .expect_err("whitespace-only --phone-cosignature-file must fail");
+
+        Ok(())
+    }
+
+    #[test]
+    fn service_upgrade_rejects_phone_cosigner_flag_conflicts_and_invalid_spki() -> eyre::Result<()>
+    {
+        let (valid_spki, _valid_cosig) = generate_p256_spki_and_der_signature(b"spki-conflict")?;
+
+        let _ = ServiceUpgradeArgs {
+            pin_phone_cosigner_spki: Some(String::from("not-a-valid-p256-spki")),
+            ..ServiceUpgradeArgs::default()
+        }
+        .validate()
+        .expect_err("malformed phone co-signer SPKI must fail eagerly before elevation");
+        let _ = ServiceUpgradeArgs {
+            pin_phone_cosigner_spki: Some(valid_spki.clone()),
+            clear_phone_cosigner: true,
+            ..ServiceUpgradeArgs::default()
+        }
+        .validate()
+        .expect_err("--pin-phone-cosigner-spki and --clear-phone-cosigner together must fail");
+        let _ = ServiceUpgradeArgs {
+            pin_phone_cosigner_spki: Some(valid_spki.clone()),
+            clear_pinned_signer: true,
+            ..ServiceUpgradeArgs::default()
+        }
+        .validate()
+        .expect_err("--pin-phone-cosigner-spki and --clear-pinned-signer together must fail");
+        let _ = ServiceUpgradeArgs {
+            signed: true,
+            manifest: Some(String::from("manifest.json")),
+            pin_phone_cosigner_spki: Some(valid_spki),
+            ..ServiceUpgradeArgs::default()
+        }
+        .validate()
+        .expect_err("--pin-phone-cosigner-spki with --signed must fail");
+        let _ = ServiceUpgradeArgs {
+            clear_phone_cosigner: true,
+            clear_pinned_signer: true,
+            ..ServiceUpgradeArgs::default()
+        }
+        .validate()
+        .expect_err("--clear-phone-cosigner and --clear-pinned-signer together must fail");
+        let _ = ServiceUpgradeArgs {
+            signed: true,
+            manifest: Some(String::from("manifest.json")),
+            clear_phone_cosigner: true,
+            ..ServiceUpgradeArgs::default()
+        }
+        .validate()
+        .expect_err("--clear-phone-cosigner with --signed must fail");
+
+        Ok(())
+    }
+
+    #[test]
+    fn service_upgrade_summary_prints_phone_cosigner_fingerprint_and_clear_status()
+    -> eyre::Result<()> {
+        let (spki_b64, _sig) = generate_p256_spki_and_der_signature(b"summary-test")?;
+        let expected_fingerprint = p256_spki_sha256_hex(&spki_b64)?;
+        let tier1 = "d".repeat(64);
+        let mut config = MachineConfig::new(String::from("S-1-5-21-1-2-3-1001"), None);
+
+        let pin_args = ServiceUpgradeArgs {
+            pin_signer_sha256: Some(tier1.clone()),
+            pin_phone_cosigner_spki: Some(spki_b64),
+            ..ServiceUpgradeArgs::default()
+        };
+        pin_args.apply_policy_update(&mut config.signed_update_policy)?;
+        let mut pin_buf = Vec::new();
+        pin_args.write_elevated_upgrade_summary(&mut pin_buf, &config, true)?;
+        let pin_output = String::from_utf8(pin_buf)?;
+        assert!(pin_output.contains(&format!("Pinned signed-update signer SHA-256: {tier1}")));
+        assert!(pin_output.contains(&format!(
+            "Pinned signed-update phone co-signer SHA-256: {expected_fingerprint}"
+        )));
+
+        let clear_args = ServiceUpgradeArgs {
+            clear_phone_cosigner: true,
+            ..ServiceUpgradeArgs::default()
+        };
+        clear_args.apply_policy_update(&mut config.signed_update_policy)?;
+        let mut clear_buf = Vec::new();
+        clear_args.write_elevated_upgrade_summary(&mut clear_buf, &config, false)?;
+        let clear_output = String::from_utf8(clear_buf)?;
+        assert!(clear_output.contains(&format!(
+            "Cleared pinned phone co-signer (Tier 1 signer SHA-256 remains pinned: {tier1})"
+        )));
+
+        Ok(())
+    }
+
+    #[test]
+    fn service_upgrade_policy_updates_require_tier1_and_preserve_existing_pins() -> eyre::Result<()>
+    {
+        let (spki_b64, _sig) = generate_p256_spki_and_der_signature(b"policy-update-test")?;
+        let tier1_a = "a".repeat(64);
+        let tier1_b = "b".repeat(64);
+
+        // Pinning a phone co-signer without an existing Tier 1 policy or --pin-signer-sha256 must fail clearly.
+        let mut none_policy = None;
+        let error = ServiceUpgradeArgs {
+            pin_phone_cosigner_spki: Some(spki_b64.clone()),
+            ..ServiceUpgradeArgs::default()
+        }
+        .apply_policy_update(&mut none_policy)
+        .expect_err("pinning phone co-signer with no Tier 1 policy must fail");
+        assert!(error.to_string().contains("Tier 1 Authenticode signer"));
+        assert_eq!(none_policy, None);
+
+        // Pinning a phone co-signer onto an existing Tier 1 policy preserves Tier 1.
+        let mut policy = Some(SignedUpdatePolicy::new(&tier1_a)?);
+        ServiceUpgradeArgs {
+            pin_phone_cosigner_spki: Some(format!("  {spki_b64}\n")),
+            ..ServiceUpgradeArgs::default()
+        }
+        .apply_policy_update(&mut policy)?;
+        let updated = policy.as_ref().expect("policy must remain present");
+        assert_eq!(updated.pinned_signer_sha256, tier1_a);
+        assert_eq!(
+            updated.phone_cosigner_p256_spki_b64.as_deref(),
+            Some(spki_b64.as_str())
+        );
+
+        // Rotating Tier 1 signer preserves the existing pinned phone co-signer.
+        ServiceUpgradeArgs {
+            pin_signer_sha256: Some(tier1_b.to_ascii_uppercase()),
+            ..ServiceUpgradeArgs::default()
+        }
+        .apply_policy_update(&mut policy)?;
+        let rotated = policy.as_ref().expect("policy must remain present");
+        assert_eq!(rotated.pinned_signer_sha256, tier1_b);
+        assert_eq!(
+            rotated.phone_cosigner_p256_spki_b64.as_deref(),
+            Some(spki_b64.as_str())
+        );
+
+        // Break-glass --clear-phone-cosigner clears only the phone co-signer.
+        ServiceUpgradeArgs {
+            clear_phone_cosigner: true,
+            ..ServiceUpgradeArgs::default()
+        }
+        .apply_policy_update(&mut policy)?;
+        let cleared = policy
+            .as_ref()
+            .expect("Tier 1 policy must remain after --clear-phone-cosigner");
+        assert_eq!(cleared.pinned_signer_sha256, tier1_b);
+        assert_eq!(cleared.phone_cosigner_p256_spki_b64, None);
+
+        // --clear-pinned-signer clears the entire policy.
+        ServiceUpgradeArgs {
+            clear_pinned_signer: true,
+            ..ServiceUpgradeArgs::default()
+        }
+        .apply_policy_update(&mut policy)?;
+        assert_eq!(policy, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn service_upgrade_loads_and_trims_phone_cosignature_file() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let cosig_path = temp_dir.path().join("cosig.txt");
+        let (_spki, cosig_b64) = generate_p256_spki_and_der_signature(b"file-load-test")?;
+
+        std::fs::write(&cosig_path, format!("\u{feff}  {cosig_b64} \r\n"))?;
+        let args = ServiceUpgradeArgs {
+            signed: true,
+            manifest: Some(String::from("manifest.json")),
+            phone_cosignature_file: Some(cosig_path.display().to_string()),
+            ..ServiceUpgradeArgs::default()
+        };
+        args.validate()?;
+        assert_eq!(args.resolve_phone_cosignature()?, Some(cosig_b64));
+
+        // Empty or whitespace-only files must be rejected.
+        let empty_path = temp_dir.path().join("empty.txt");
+        std::fs::write(&empty_path, "\u{feff}  \r\n\t ")?;
+        let empty_args = ServiceUpgradeArgs {
+            signed: true,
+            manifest: Some(String::from("manifest.json")),
+            phone_cosignature_file: Some(empty_path.display().to_string()),
+            ..ServiceUpgradeArgs::default()
+        };
+        let _ = empty_args
+            .resolve_phone_cosignature()
+            .expect_err("whitespace-only co-signature file must fail");
+
+        // Missing file must report a clear read error.
+        let missing_path = temp_dir.path().join("does-not-exist.txt");
+        let missing_args = ServiceUpgradeArgs {
+            signed: true,
+            manifest: Some(String::from("manifest.json")),
+            phone_cosignature_file: Some(missing_path.display().to_string()),
+            ..ServiceUpgradeArgs::default()
+        };
+        let _ = missing_args
+            .resolve_phone_cosignature()
+            .expect_err("missing co-signature file must fail");
+
+        Ok(())
     }
 }

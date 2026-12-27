@@ -1,6 +1,8 @@
 use crate::machine::MachineConfig;
 use crate::machine::config::DEFAULT_SERVICE_NAME;
 use crate::machine::service::query_service_state;
+use crate::machine::update::SignedUpdatePolicy;
+use crate::machine::update::phone_cosignature::p256_spki_sha256_hex;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use std::io::Write;
@@ -48,11 +50,7 @@ impl ServiceStatusArgs {
                 )?;
             }
             if let Some(policy) = &config.signed_update_policy {
-                writeln!(
-                    writer,
-                    "machine-signed-update-pinned-signer={}",
-                    policy.pinned_signer_sha256
-                )?;
+                write_signed_update_policy_status(&mut writer, policy)?;
             }
         }
         if let Some(ready_daemon) = daemon_ready {
@@ -103,6 +101,74 @@ impl ServiceStatusArgs {
             )?;
         }
         writer.flush()?;
+        Ok(())
+    }
+}
+
+fn write_signed_update_policy_status(
+    writer: &mut impl Write,
+    policy: &SignedUpdatePolicy,
+) -> eyre::Result<()> {
+    writeln!(
+        writer,
+        "machine-signed-update-pinned-signer={}",
+        policy.pinned_signer_sha256
+    )?;
+    writeln!(
+        writer,
+        "machine-signed-update-phone-cosigner-pinned={}",
+        policy.phone_cosigner_p256_spki_b64.is_some()
+    )?;
+    if let Some(spki_b64) = &policy.phone_cosigner_p256_spki_b64 {
+        let fingerprint = p256_spki_sha256_hex(spki_b64)?;
+        writeln!(
+            writer,
+            "machine-signed-update-phone-cosigner-sha256={fingerprint}"
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_signed_update_policy_status;
+    use crate::machine::update::SignedUpdatePolicy;
+    use crate::machine::update::phone_cosignature::p256_spki_sha256_hex;
+    use crate::machine::update::phone_cosignature::tests::generate_p256_spki_and_der_signature;
+
+    #[test]
+    fn writes_signed_update_status_without_phone_cosigner() -> eyre::Result<()> {
+        let thumb = "a".repeat(64);
+        let policy = SignedUpdatePolicy::new(&thumb)?;
+        let mut buf = Vec::new();
+        write_signed_update_policy_status(&mut buf, &policy)?;
+        let output = String::from_utf8(buf)?;
+        assert_eq!(
+            output,
+            format!(
+                "machine-signed-update-pinned-signer={thumb}\nmachine-signed-update-phone-cosigner-pinned=false\n"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn writes_signed_update_status_with_phone_cosigner_fingerprint() -> eyre::Result<()> {
+        let thumb = "b".repeat(64);
+        let (spki_b64, _sig) = generate_p256_spki_and_der_signature(b"status-test")?;
+        let expected_sha = p256_spki_sha256_hex(&spki_b64)?;
+        let mut policy = SignedUpdatePolicy::new(&thumb)?;
+        policy.phone_cosigner_p256_spki_b64 = Some(spki_b64);
+
+        let mut buf = Vec::new();
+        write_signed_update_policy_status(&mut buf, &policy)?;
+        let output = String::from_utf8(buf)?;
+        assert_eq!(
+            output,
+            format!(
+                "machine-signed-update-pinned-signer={thumb}\nmachine-signed-update-phone-cosigner-pinned=true\nmachine-signed-update-phone-cosigner-sha256={expected_sha}\n"
+            )
+        );
         Ok(())
     }
 }

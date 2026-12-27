@@ -3,7 +3,9 @@ param(
     [switch]$Sign,
     [switch]$SignedUpgradeService,
     [string]$ManifestPath,
-    [UInt64]$UpdateSequence = 0
+    [UInt64]$UpdateSequence = 0,
+    [switch]$PhoneCosign,
+    [string]$PhoneCosignaturePath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,6 +14,21 @@ $serviceExe = Join-Path $env:ProgramData 'teamy_mft\bin\teamy-mft.exe'
 
 if ($UpgradeService -and $SignedUpgradeService) {
     Write-Error "Cannot combine -UpgradeService (elevated) and -SignedUpgradeService (unprivileged signed self-update)."
+    exit 1
+}
+
+if (($PhoneCosign -or $PSBoundParameters.ContainsKey('PhoneCosignaturePath')) -and -not $SignedUpgradeService) {
+    Write-Error "-PhoneCosign and -PhoneCosignaturePath require -SignedUpgradeService."
+    exit 1
+}
+
+if ($PSBoundParameters.ContainsKey('PhoneCosignaturePath') -and [string]::IsNullOrWhiteSpace($PhoneCosignaturePath)) {
+    Write-Error "-PhoneCosignaturePath must not be empty."
+    exit 1
+}
+
+if (-not $PhoneCosign -and $PhoneCosignaturePath -and -not (Test-Path -LiteralPath $PhoneCosignaturePath)) {
+    Write-Error "Phone co-signature file was not found at $PhoneCosignaturePath."
     exit 1
 }
 
@@ -64,18 +81,32 @@ if ($Sign -or $SignedUpgradeService) {
         }
         $appVersion = $versionMatch.Groups[1].Value
 
-        & $brokerCmd.Source sign `
-            $installedCliExe `
-            --tier privileged-service-update `
-            --target-app $serviceName `
-            --purpose "Sign teamy-mft-daemon update $appVersion ($gitRevision)" `
-            --requesting-app teamy-mft-install `
-            --target-service $serviceName `
-            --app-version $appVersion `
-            --git-revision $gitRevision `
-            --build-unix-ms $buildUnixMs.ToString() `
-            --update-sequence $sequence.ToString() `
-            --manifest-out $manifestOut
+        $brokerArgs = @(
+            'sign',
+            $installedCliExe,
+            '--tier', 'privileged-service-update',
+            '--target-app', $serviceName,
+            '--purpose', "Sign teamy-mft-daemon update $appVersion ($gitRevision)",
+            '--requesting-app', 'teamy-mft-install',
+            '--target-service', $serviceName,
+            '--app-version', $appVersion,
+            '--git-revision', $gitRevision,
+            '--build-unix-ms', $buildUnixMs.ToString(),
+            '--update-sequence', $sequence.ToString(),
+            '--manifest-out', $manifestOut
+        )
+
+        $cosigOut = $null
+        if ($PhoneCosign) {
+            $cosigOut = if ($PhoneCosignaturePath) {
+                $PhoneCosignaturePath
+            } else {
+                Join-Path $env:TEMP "teamy-mft-update-$buildUnixMs.cosig.txt"
+            }
+            $brokerArgs += @('--phone-cosign', '--cosignature-out', $cosigOut)
+        }
+
+        & $brokerCmd.Source @brokerArgs
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }
@@ -84,7 +115,23 @@ if ($Sign -or $SignedUpgradeService) {
             exit 1
         }
 
-        & $installedCliExe service upgrade --signed --manifest $manifestOut --candidate $installedCliExe
+        $upgradeArgs = @(
+            'service', 'upgrade',
+            '--signed',
+            '--manifest', $manifestOut,
+            '--candidate', $installedCliExe
+        )
+        if ($PhoneCosign) {
+            if (-not (Test-Path -LiteralPath $cosigOut)) {
+                Write-Error "teamy-broker sign did not produce phone co-signature file at $cosigOut."
+                exit 1
+            }
+            $upgradeArgs += @('--phone-cosignature-file', $cosigOut)
+        } elseif ($PhoneCosignaturePath) {
+            $upgradeArgs += @('--phone-cosignature-file', $PhoneCosignaturePath)
+        }
+
+        & $installedCliExe @upgradeArgs
         exit $LASTEXITCODE
     }
 
@@ -110,10 +157,13 @@ $status = @(& teamy-mft service status 2>$null)
 $matching = $status | Select-String -Pattern '^machine-daemon-build-fully-matching=' | Select-Object -First 1
 $serviceState = $status | Select-String -Pattern '^machine-service-state=' | Select-Object -First 1
 $pinnedSigner = $status | Select-String -Pattern '^machine-signed-update-pinned-signer=' | Select-Object -First 1
+$phoneCosignerPinned = $status | Select-String -Pattern '^machine-signed-update-phone-cosigner-pinned=true$' | Select-Object -First 1
 $daemonNeedsUpgrade = ($matching -and $matching.Line.Trim() -eq 'machine-daemon-build-fully-matching=false') -or
     (-not $matching -and $serviceState -and $serviceState.Line.Trim() -eq 'machine-service-state=running')
 if ($daemonNeedsUpgrade) {
-    if ($pinnedSigner) {
+    if ($pinnedSigner -and $phoneCosignerPinned) {
+        Write-Host "Run './install.ps1 -SignedUpgradeService -PhoneCosign' (unprivileged phone co-signed update) or 'teamy-mft service upgrade' (elevated) to update the privileged daemon binary."
+    } elseif ($pinnedSigner) {
         Write-Host "Run './install.ps1 -SignedUpgradeService' (unprivileged signed update) or 'teamy-mft service upgrade' (elevated) to update the privileged daemon binary."
     } else {
         Write-Host "Run 'teamy-mft service upgrade' (elevated) or './install.ps1 -UpgradeService' to update the privileged daemon binary."
