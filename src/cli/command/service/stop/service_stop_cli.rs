@@ -69,6 +69,13 @@ impl ServiceStopArgs {
                         }
                     }
                 }
+                WindowsServiceState::StopPending => {
+                    wait_for_stopped(service_name, std::time::Duration::from_secs(10))
+                        .wrap_err_with(|| {
+                            format!("Timed out waiting for {service_name} to finish stopping")
+                        })?;
+                    true
+                }
                 WindowsServiceState::Stopped
                 | WindowsServiceState::Missing
                 | WindowsServiceState::Unknown(_) => false,

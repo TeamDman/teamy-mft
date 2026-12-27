@@ -147,7 +147,7 @@ impl ServiceUpgradeArgs {
             service_state,
             WindowsServiceState::Running | WindowsServiceState::StartPending
         );
-        if was_running {
+        if was_running || service_state == WindowsServiceState::StopPending {
             stop_service_if_running(&config.service_name)?;
         }
 

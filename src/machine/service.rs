@@ -51,6 +51,7 @@ use windows::Win32::System::Services::SERVICE_START;
 use windows::Win32::System::Services::SERVICE_START_PENDING;
 use windows::Win32::System::Services::SERVICE_START_TYPE;
 use windows::Win32::System::Services::SERVICE_STATUS;
+use windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE;
 use windows::Win32::System::Services::SERVICE_STATUS_PROCESS;
 use windows::Win32::System::Services::SERVICE_STOP;
 use windows::Win32::System::Services::SERVICE_STOP_PENDING;
@@ -147,7 +148,33 @@ pub enum WindowsServiceState {
     Stopped,
     StartPending,
     Running,
+    StopPending,
     Unknown(u32),
+}
+
+impl WindowsServiceState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Stopped => "stopped",
+            Self::StartPending => "start-pending",
+            Self::Running => "running",
+            Self::StopPending => "stop-pending",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+#[must_use]
+fn map_service_current_state(state: SERVICE_STATUS_CURRENT_STATE) -> WindowsServiceState {
+    match state {
+        SERVICE_START_PENDING => WindowsServiceState::StartPending,
+        SERVICE_RUNNING => WindowsServiceState::Running,
+        SERVICE_STOP_PENDING => WindowsServiceState::StopPending,
+        SERVICE_STOPPED => WindowsServiceState::Stopped,
+        other => WindowsServiceState::Unknown(other.0),
+    }
 }
 
 #[must_use]
@@ -579,12 +606,7 @@ pub fn query_service_state(service_name: &str) -> eyre::Result<WindowsServiceSta
         .into());
     }
 
-    Ok(match status.dwCurrentState {
-        SERVICE_START_PENDING => WindowsServiceState::StartPending,
-        SERVICE_RUNNING => WindowsServiceState::Running,
-        SERVICE_STOPPED | SERVICE_STOP_PENDING => WindowsServiceState::Stopped,
-        other => WindowsServiceState::Unknown(other.0),
-    })
+    Ok(map_service_current_state(status.dwCurrentState))
 }
 
 #[must_use]
@@ -603,6 +625,9 @@ pub fn start_service_if_needed(service_name: &str) -> eyre::Result<()> {
         WindowsServiceState::Running | WindowsServiceState::StartPending => return Ok(()),
         WindowsServiceState::Missing => {
             eyre::bail!("Service {} is not installed", service_name);
+        }
+        WindowsServiceState::StopPending => {
+            wait_for_stopped(service_name, std::time::Duration::from_secs(10))?;
         }
         WindowsServiceState::Stopped | WindowsServiceState::Unknown(_) => {}
     }
@@ -642,11 +667,15 @@ pub fn start_service_if_needed(service_name: &str) -> eyre::Result<()> {
 ///
 /// Returns an error if the service cannot be stopped.
 pub fn stop_service_if_running(service_name: &str) -> eyre::Result<bool> {
-    if !matches!(
-        query_service_state(service_name)?,
-        WindowsServiceState::Running | WindowsServiceState::StartPending
-    ) {
-        return Ok(false);
+    match query_service_state(service_name)? {
+        WindowsServiceState::Running | WindowsServiceState::StartPending => {}
+        WindowsServiceState::StopPending => {
+            wait_for_stopped(service_name, std::time::Duration::from_secs(10))?;
+            return Ok(true);
+        }
+        WindowsServiceState::Stopped
+        | WindowsServiceState::Missing
+        | WindowsServiceState::Unknown(_) => return Ok(false),
     }
 
     // SAFETY: Null machine/database names select the local default SCM database and the returned
@@ -701,19 +730,38 @@ fn wait_for_running(service_name: &str, timeout: std::time::Duration) -> eyre::R
 ///
 /// Returns an error if the service does not reach the stopped state before `timeout`.
 pub fn wait_for_stopped(service_name: &str, timeout: std::time::Duration) -> eyre::Result<()> {
+    wait_for_stopped_with(
+        service_name,
+        timeout,
+        std::time::Duration::from_millis(100),
+        || query_service_state(service_name),
+    )
+}
+
+fn wait_for_stopped_with<F>(
+    service_name: &str,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut query_state: F,
+) -> eyre::Result<()>
+where
+    F: FnMut() -> eyre::Result<WindowsServiceState>,
+{
     let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        match query_service_state(service_name)? {
+    loop {
+        match query_state()? {
             WindowsServiceState::Stopped | WindowsServiceState::Missing => return Ok(()),
             WindowsServiceState::Running
             | WindowsServiceState::StartPending
+            | WindowsServiceState::StopPending
             | WindowsServiceState::Unknown(_) => {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                if start.elapsed() >= timeout {
+                    eyre::bail!("Timed out waiting for {} to stop", service_name);
+                }
+                std::thread::sleep(poll_interval);
             }
         }
     }
-
-    eyre::bail!("Timed out waiting for {} to stop", service_name);
 }
 
 fn wait_for_missing(service_name: &str, timeout: std::time::Duration) -> eyre::Result<()> {
@@ -749,16 +797,67 @@ impl Drop for LocalFreeSecurityDescriptor {
 #[cfg(test)]
 mod tests {
     use super::ServiceQueryError;
+    use super::WindowsServiceState;
     use super::encode_multi_sz;
     use super::is_development_target_exe;
+    use super::map_service_current_state;
     use super::remove_service_binary;
     use super::required_service_privileges;
     use super::stage_service_binary;
+    use super::wait_for_stopped_with;
     use std::path::Path;
+    use std::time::Duration;
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+    use windows::Win32::System::Services::SERVICE_RUNNING;
+    use windows::Win32::System::Services::SERVICE_START_PENDING;
+    use windows::Win32::System::Services::SERVICE_STOP_PENDING;
+    use windows::Win32::System::Services::SERVICE_STOPPED;
     use windows::core::Error as WindowsError;
     use windows::core::HRESULT;
+
+    #[test]
+    fn maps_stop_pending_distinct_from_stopped() {
+        assert_eq!(
+            map_service_current_state(SERVICE_START_PENDING),
+            WindowsServiceState::StartPending
+        );
+        assert_eq!(
+            map_service_current_state(SERVICE_RUNNING),
+            WindowsServiceState::Running
+        );
+        assert_eq!(
+            map_service_current_state(SERVICE_STOP_PENDING),
+            WindowsServiceState::StopPending
+        );
+        assert_eq!(
+            map_service_current_state(SERVICE_STOPPED),
+            WindowsServiceState::Stopped
+        );
+    }
+
+    #[test]
+    fn wait_for_stopped_waits_through_stop_pending_until_stopped() -> eyre::Result<()> {
+        let mut states = [
+            WindowsServiceState::Running,
+            WindowsServiceState::StopPending,
+            WindowsServiceState::StopPending,
+            WindowsServiceState::Stopped,
+        ]
+        .into_iter();
+        let mut polls = 0usize;
+        wait_for_stopped_with(
+            "teamy-mft-daemon",
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            || {
+                polls += 1;
+                Ok(states.next().unwrap_or(WindowsServiceState::Stopped))
+            },
+        )?;
+        assert_eq!(polls, 4);
+        Ok(())
+    }
 
     #[test]
     fn detects_cargo_debug_and_release_exes() {

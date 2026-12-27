@@ -31,17 +31,7 @@ impl ServiceStatusArgs {
         let mut stdout = std::io::stdout().lock();
         let mut writer = CancellableWriter::new(&mut stdout, cancellation_scope);
         writeln!(writer, "machine-service-name={service_name}")?;
-        writeln!(
-            writer,
-            "machine-service-state={}",
-            match service_state {
-                crate::machine::service::WindowsServiceState::Missing => "missing",
-                crate::machine::service::WindowsServiceState::Stopped => "stopped",
-                crate::machine::service::WindowsServiceState::StartPending => "start-pending",
-                crate::machine::service::WindowsServiceState::Running => "running",
-                crate::machine::service::WindowsServiceState::Unknown(_) => "unknown",
-            }
-        )?;
+        writeln!(writer, "machine-service-state={}", service_state.as_str())?;
         writeln!(
             writer,
             "machine-daemon-reachable={}",
