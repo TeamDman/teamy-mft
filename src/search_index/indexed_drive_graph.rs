@@ -23,6 +23,10 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use tracing::warn;
 
@@ -132,33 +136,74 @@ impl IndexedDriveGraph {
         mft_file: &MftFile,
         cancel: &CancellationScope,
     ) -> eyre::Result<Self> {
+        Self::from_mft_with_progress(drive_letter, mft_file, cancel, |_, _| {})
+    }
+
+    /// Build the identity graph while reporting `(processed_records, total_records)` progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if records are invalid, no root exists or cancellation is requested.
+    pub fn from_mft_with_progress(
+        drive_letter: DriveLetter,
+        mft_file: &MftFile,
+        cancel: &CancellationScope,
+        on_progress: impl Fn(u64, u64) + Send + Sync,
+    ) -> eyre::Result<Self> {
         let records = mft_file
             .iter_records()
             .filter(|record| record.len() >= 0x30 && &record[..4] == b"FILE")
             .collect::<Vec<_>>();
         let mut extensions = FxHashMap::<u64, Vec<_>>::default();
+        let mut base_records = Vec::with_capacity(records.len());
         for record in &records {
             let base_frn = record.get_base_reference_raw();
             if base_frn != 0 {
                 extensions.entry(base_frn).or_default().push(record);
+            } else {
+                base_records.push(record);
             }
         }
-        let nodes = records
-            .par_iter()
-            .filter(|record| record.get_base_reference_raw() == 0)
-            .map(|record| {
-                cancel.bail_if_cancelled()?;
-                let frn = MftRecordReference::from_parts(
-                    record.get_record_number(),
-                    MftSequenceNumber::new(record.get_sequence_number()),
-                )
-                .to_raw();
-                IndexedFileRecord::from_mft_records(
-                    record,
-                    extensions.get(&frn).into_iter().flatten().copied(),
-                )
+        let total = u64::try_from(base_records.len()).unwrap_or(u64::MAX);
+        on_progress(0, total);
+        let completed = AtomicU64::new(0);
+        let last_report_ms = AtomicU64::new(0);
+        let start = Instant::now();
+        let nodes = base_records
+            .par_chunks(2_048)
+            .map(|chunk| {
+                let mut local = Vec::with_capacity(chunk.len());
+                for record in chunk {
+                    cancel.bail_if_cancelled()?;
+                    let frn = MftRecordReference::from_parts(
+                        record.get_record_number(),
+                        MftSequenceNumber::new(record.get_sequence_number()),
+                    )
+                    .to_raw();
+                    local.push(IndexedFileRecord::from_mft_records(
+                        record,
+                        extensions.get(&frn).into_iter().flatten().copied(),
+                    )?);
+                }
+                let done = completed
+                    .fetch_add(u64::try_from(chunk.len()).unwrap_or(0), Ordering::Relaxed)
+                    + u64::try_from(chunk.len()).unwrap_or(0);
+                let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let prev_ms = last_report_ms.load(Ordering::Relaxed);
+                if elapsed_ms.saturating_sub(prev_ms) >= 60
+                    && last_report_ms
+                        .compare_exchange(prev_ms, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    on_progress(done, total);
+                }
+                eyre::Ok(local)
             })
-            .collect::<eyre::Result<Vec<_>>>()?;
+            .collect::<eyre::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        on_progress(total, total);
         let root_frn = nodes
             .iter()
             .find(|(frn, node)| {
@@ -484,17 +529,31 @@ impl IndexedDriveGraph {
         &self,
         cancel: &CancellationScope,
     ) -> eyre::Result<Vec<SearchIndexPathRow>> {
-        self.projected_rows(cancel).map(|rows| {
-            rows.into_iter()
-                .map(|projected| SearchIndexPathRow {
-                    path: projected.path,
-                    has_deleted_entries: !projected.is_live,
-                    frn: Some(projected.frn),
-                    modified_unix_ms: projected.modified_unix_ms,
-                    size_bytes: projected.size_bytes,
-                })
-                .collect()
-        })
+        self.project_rows_with_progress(cancel, |_, _| {})
+    }
+
+    /// Project the complete identity graph into search-index path rows while reporting progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if cancellation is requested while projecting the complete graph.
+    pub fn project_rows_with_progress(
+        &self,
+        cancel: &CancellationScope,
+        on_progress: impl FnMut(u64, u64),
+    ) -> eyre::Result<Vec<SearchIndexPathRow>> {
+        self.projected_rows_with_progress(cancel, on_progress)
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|projected| SearchIndexPathRow {
+                        path: projected.path,
+                        has_deleted_entries: !projected.is_live,
+                        frn: Some(projected.frn),
+                        modified_unix_ms: projected.modified_unix_ms,
+                        size_bytes: projected.size_bytes,
+                    })
+                    .collect()
+            })
     }
 
     /// # Errors
@@ -504,10 +563,24 @@ impl IndexedDriveGraph {
         &self,
         cancel: &CancellationScope,
     ) -> eyre::Result<Vec<ProjectedIndexPath>> {
+        self.projected_rows_with_progress(cancel, |_, _| {})
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if cancellation is requested while projecting records.
+    pub fn projected_rows_with_progress(
+        &self,
+        cancel: &CancellationScope,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> eyre::Result<Vec<ProjectedIndexPath>> {
         let mut memo = FxHashMap::<u64, Vec<ProjectedIndexPath>>::default();
         let mut visiting = FxHashSet::<u64>::default();
         let mut path_states = BTreeMap::<Pathlike, ProjectedIndexPath>::new();
-        for frn in self.nodes.keys().copied() {
+        let total = u64::try_from(self.nodes.len()).unwrap_or(u64::MAX);
+        on_progress(0, total);
+        let mut last_report = Instant::now();
+        for (index, frn) in self.nodes.keys().copied().enumerate() {
             cancel.bail_if_cancelled()?;
             for projected in self.projected_paths_for(frn, &mut memo, &mut visiting) {
                 cancel.bail_if_cancelled()?;
@@ -522,7 +595,15 @@ impl IndexedDriveGraph {
                     })
                     .or_insert(projected);
             }
+            if index.is_multiple_of(4_096) {
+                let now = Instant::now();
+                if now.duration_since(last_report) >= Duration::from_millis(60) {
+                    last_report = now;
+                    on_progress(u64::try_from(index + 1).unwrap_or(total), total);
+                }
+            }
         }
+        on_progress(total, total);
         Ok(path_states.into_values().collect())
     }
 

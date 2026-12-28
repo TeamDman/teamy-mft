@@ -1,4 +1,4 @@
-use crate::mft::fast_fixup::apply_fixups_parallel;
+use crate::mft::fast_fixup::apply_fixups_parallel_with_progress;
 use crate::mft::mft_record_iter::MftRecordIter;
 use crate::mft::mft_record_size::MftRecordSize;
 use bytes::Bytes;
@@ -10,6 +10,7 @@ use std::fmt::Debug;
 use std::io::Read;
 use std::ops::Deref;
 use std::path::Path;
+use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use teamy_uom_extensions::HumanInformationExt;
@@ -40,7 +41,10 @@ impl Deref for MftFile {
     }
 }
 impl MftFile {
-    fn validate_and_apply_fixups(raw: &mut [u8]) -> eyre::Result<()> {
+    fn validate_and_apply_fixups(
+        raw: &mut [u8],
+        on_fixup_progress: impl Fn(u64, u64) + Send + Sync,
+    ) -> eyre::Result<()> {
         {
             let _span = debug_span!("validate_minimum_header_size", raw_len = raw.len()).entered();
             if raw.len() < 0x20 {
@@ -78,7 +82,8 @@ impl MftFile {
         {
             let _span =
                 debug_span!("apply_fixups_parallel", entry_size_bytes = entry_size_bytes).entered();
-            let _stats = apply_fixups_parallel(raw, entry_size_bytes);
+            let _stats =
+                apply_fixups_parallel_with_progress(raw, entry_size_bytes, on_fixup_progress);
         }
 
         Ok(())
@@ -120,6 +125,21 @@ impl MftFile {
     /// Returns an error if the file cannot be opened, read, parsed, or if cancellation is requested.
     #[instrument(level = "debug")]
     pub fn from_path(mft_file_path: &Path, cancel: &CancellationScope) -> eyre::Result<Self> {
+        Self::from_path_with_progress(mft_file_path, cancel, |_, _| {}, |_, _| {})
+    }
+
+    /// Load an MFT file from `mft_file_path`, reporting read byte progress and parallel fixup progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened, read, parsed, or if cancellation is requested.
+    #[instrument(level = "debug", skip(on_load_progress, on_fixup_progress))]
+    pub fn from_path_with_progress(
+        mft_file_path: &Path,
+        cancel: &CancellationScope,
+        mut on_load_progress: impl FnMut(u64, u64),
+        on_fixup_progress: impl Fn(u64, u64) + Send + Sync,
+    ) -> eyre::Result<Self> {
         let file = {
             let _span = debug_span!("open_file", path = %mft_file_path.display()).entered();
             std::fs::File::open(mft_file_path)
@@ -151,6 +171,8 @@ impl MftFile {
             mft_file_size.format_human(BINARY)
         );
         let read_start = Instant::now();
+        let total_bytes = u64::try_from(mft_file_size.get::<byte>()).unwrap_or(u64::MAX);
+        on_load_progress(0, total_bytes);
         let bytes = {
             let _span = debug_span!(
                 "read_all_bytes",
@@ -163,6 +185,8 @@ impl MftFile {
                 .wrap_err("Cannot reserve cached MFT buffer")?;
             buf.resize(mft_file_size.get::<byte>(), 0);
             let mut reader = file;
+            let mut read_so_far = 0u64;
+            let mut last_report = Instant::now();
             for chunk in buf.chunks_mut(Information::new::<mebibyte>(1).get::<byte>()) {
                 if cancel.is_cancelled() {
                     bail!("Cancelled reading {}", mft_file_path.display());
@@ -170,13 +194,21 @@ impl MftFile {
                 reader
                     .read_exact(chunk)
                     .wrap_err_with(|| format!("Failed to read {}", mft_file_path.display()))?;
+                read_so_far = read_so_far.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+                let now = Instant::now();
+                if now.duration_since(last_report) >= Duration::from_millis(60)
+                    || read_so_far >= total_bytes
+                {
+                    last_report = now;
+                    on_load_progress(read_so_far, total_bytes);
+                }
             }
             buf
         };
 
         let rtn = {
             let _span = debug_span!("construct_from_bytes").entered();
-            MftFile::from_vec(bytes)?
+            MftFile::from_vec_with_progress(bytes, on_fixup_progress)?
         };
 
         // Log summary
@@ -198,7 +230,7 @@ impl MftFile {
     /// Returns an error if the bytes are invalid or fixups fail.
     #[instrument(level = "debug", skip_all)]
     pub fn from_bytes(mut raw: BytesMut) -> eyre::Result<Self> {
-        Self::validate_and_apply_fixups(raw.as_mut())?;
+        Self::validate_and_apply_fixups(raw.as_mut(), |_, _| {})?;
 
         let bytes = {
             let _span = debug_span!("freeze_bytes").entered();
@@ -217,8 +249,21 @@ impl MftFile {
     ///
     /// Returns an error if the bytes are invalid or fixups fail.
     #[instrument(level = "debug", skip_all)]
-    pub fn from_vec(mut raw: Vec<u8>) -> eyre::Result<Self> {
-        Self::validate_and_apply_fixups(&mut raw)?;
+    pub fn from_vec(raw: Vec<u8>) -> eyre::Result<Self> {
+        Self::from_vec_with_progress(raw, |_, _| {})
+    }
+
+    /// Construct from owned logical MFT bytes while reporting parallel fixup progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bytes are invalid or fixups fail.
+    #[instrument(level = "debug", skip_all)]
+    pub fn from_vec_with_progress(
+        mut raw: Vec<u8>,
+        on_fixup_progress: impl Fn(u64, u64) + Send + Sync,
+    ) -> eyre::Result<Self> {
+        Self::validate_and_apply_fixups(&mut raw, on_fixup_progress)?;
         Ok(MftFile {
             bytes: Bytes::from(raw),
         })

@@ -36,6 +36,32 @@ impl IndexedFileRecord {
     const ATTR_FILE_NAME: u32 = 0x30;
     const ATTR_DATA: u32 = 0x80;
 
+    /// Read the full 64-bit NTFS file reference (record number + sequence number) from a
+    /// raw `FILE` record header without touching sector fixups or attribute payloads.
+    #[must_use]
+    pub fn header_frn_if_file_record(bytes: &[u8]) -> Option<u64> {
+        if bytes.len() < 0x30 || &bytes[..4] != b"FILE" {
+            return None;
+        }
+        let sequence = u16::from_le_bytes([bytes[0x10], bytes[0x11]]);
+        let record_number =
+            u32::from_le_bytes([bytes[0x2c], bytes[0x2d], bytes[0x2e], bytes[0x2f]]);
+        Some(
+            MftRecordReference::from_parts(record_number.into(), MftSequenceNumber::new(sequence))
+                .to_raw(),
+        )
+    }
+
+    /// Read the `$LogFile` sequence number (LSN) from a raw `FILE` record header.
+    #[must_use]
+    pub fn record_lsn(bytes: &[u8]) -> Option<u64> {
+        if bytes.len() < 0x30 || &bytes[..4] != b"FILE" {
+            return None;
+        }
+        let raw = bytes.get(0x08..0x10)?.try_into().ok()?;
+        Some(u64::from_le_bytes(raw))
+    }
+
     /// Decode a single native NTFS record, accepting raw or already-restored sector tails.
     ///
     /// # Errors
@@ -44,6 +70,34 @@ impl IndexedFileRecord {
     /// External `FILE_NAME` attributes and nonresident `ATTRIBUTE_LIST` values are rejected:
     /// this targeted reader cannot claim a complete link set without their extension records.
     pub fn from_record_bytes(bytes: &[u8]) -> eyre::Result<(u64, Self)> {
+        let allocated_size = Self::validate_record_header_and_usa_bounds(bytes)?;
+        let mut record_bytes = bytes[..allocated_size].to_vec();
+        eyre::ensure!(
+            apply_fixup_in_place(&mut record_bytes) != FixupState::Invalid,
+            "Invalid NTFS file record sector fixups"
+        );
+        Self::decode_restored_record_bytes(record_bytes)
+    }
+
+    /// Decode an already-restored in-memory cached NTFS file record without applying USA fixups.
+    ///
+    /// `FSCTL_GET_NTFS_FILE_RECORD` reads `$Mft` pages from the Windows Cache Manager, where
+    /// `ntfs.sys` already reverted USA sector fixups on paging read and mutates attributes in
+    /// RAM without rewriting the USA header until the lazy writer flushes the dirty page to disk.
+    /// Callers must only use this path after confirming the record came from the live NTFS cache
+    /// (not raw un-fixed-up disk sectors).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the header, USA layout, attributes, links, or `ATTRIBUTE_LIST`
+    /// invariants fail validation.
+    pub fn from_cached_record_bytes_without_fixups(bytes: &[u8]) -> eyre::Result<(u64, Self)> {
+        let allocated_size = Self::validate_record_header_and_usa_bounds(bytes)?;
+        let record_bytes = bytes[..allocated_size].to_vec();
+        Self::decode_restored_record_bytes(record_bytes)
+    }
+
+    fn validate_record_header_and_usa_bounds(bytes: &[u8]) -> eyre::Result<usize> {
         eyre::ensure!(bytes.len() >= 0x30, "NTFS file record header is truncated");
         eyre::ensure!(&bytes[..4] == b"FILE", "Invalid NTFS file record signature");
         let allocated_size = usize::try_from(u32::from_le_bytes(bytes[0x1c..0x20].try_into()?))?;
@@ -53,16 +107,23 @@ impl IndexedFileRecord {
                 && allocated_size <= bytes.len(),
             "Invalid NTFS file record allocated size {allocated_size}"
         );
+        let usa_offset = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
         let usa_words = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
         eyre::ensure!(
             usa_words == allocated_size / 512 + 1,
             "Invalid NTFS file record update sequence array size"
         );
-        let mut record_bytes = bytes[..allocated_size].to_vec();
+        let usa_end = usa_offset
+            .checked_add(usa_words.saturating_mul(2))
+            .ok_or_else(|| eyre::eyre!("NTFS file record update sequence array overflow"))?;
         eyre::ensure!(
-            apply_fixup_in_place(&mut record_bytes) != FixupState::Invalid,
-            "Invalid NTFS file record sector fixups"
+            usa_offset >= 0x2a && usa_end <= allocated_size,
+            "Invalid NTFS file record update sequence array bounds"
         );
+        Ok(allocated_size)
+    }
+
+    fn decode_restored_record_bytes(record_bytes: Vec<u8>) -> eyre::Result<(u64, Self)> {
         let record = MftRecord::from_bytes_unchecked(Bytes::from(record_bytes));
         eyre::ensure!(
             record.get_base_reference_raw() == 0,

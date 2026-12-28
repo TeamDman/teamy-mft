@@ -15,6 +15,7 @@ use crate::query::BatchLookupRequest;
 use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
 use crate::sync::SyncPlan;
+use crate::sync::SyncProgressEvent;
 
 #[vox::service]
 pub trait MachineDaemonRpc {
@@ -47,6 +48,7 @@ pub trait MachineDaemonRpc {
     async fn sync(
         &self,
         sync_plan: SyncPlan,
+        progress: vox::Tx<SyncProgressEvent>,
         logs: vox::Tx<DaemonLogWireEvent>,
         cancel: vox::Rx<u8>,
     ) -> Result<(), MachineError>;

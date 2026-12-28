@@ -128,11 +128,24 @@ mod tests {
         async fn sync(
             &self,
             sync_plan: sync::SyncPlan,
+            progress: vox::Tx<sync::SyncProgressEvent>,
             logs: vox::Tx<DaemonLogWireEvent>,
             _cancel: vox::Rx<u8>,
         ) -> Result<(), MachineError> {
             assert_eq!(usize::from(sync_plan.parallel), self.expected_sync_parallel);
             assert_eq!(sync_plan.drive_letter_pattern.as_ref(), "CD");
+            progress
+                .send(sync::SyncProgressEvent::DriveProgress {
+                    drive_letter: DriveLetter::C,
+                    phase: sync::SyncDrivePhase::BuildingSearchIndex,
+                    completed: 50,
+                    total: 100,
+                    unit: String::from("rows"),
+                    detail: Some(String::from("indexing rows")),
+                })
+                .await
+                .unwrap();
+            progress.close(Vec::new().into()).await.unwrap();
             logs.close(Vec::new().into()).await.unwrap();
             Ok(())
         }
@@ -343,6 +356,22 @@ mod tests {
                     .await
                     .unwrap();
                 let _guard = server.await.unwrap();
+                let (progress_tx, mut progress_rx) = vox::channel::<sync::SyncProgressEvent>();
+                let progress = tokio::spawn(async move {
+                    let event = progress_rx.recv().await.unwrap().expect("progress event");
+                    assert_eq!(
+                        event.get(),
+                        &sync::SyncProgressEvent::DriveProgress {
+                            drive_letter: DriveLetter::C,
+                            phase: sync::SyncDrivePhase::BuildingSearchIndex,
+                            completed: 50,
+                            total: 100,
+                            unit: String::from("rows"),
+                            detail: Some(String::from("indexing rows")),
+                        }
+                    );
+                    assert!(progress_rx.recv().await.unwrap().is_none());
+                });
                 let (logs_tx, mut logs_rx) = vox::channel::<DaemonLogWireEvent>();
                 let logs = tokio::spawn(async move {
                     assert!(logs_rx.recv().await.unwrap().is_none());
@@ -353,7 +382,11 @@ mod tests {
                     ..Default::default()
                 };
                 let (_cancel_tx, cancel_rx) = vox::channel::<u8>();
-                client.sync(plan, logs_tx, cancel_rx).await.unwrap();
+                client
+                    .sync(plan, progress_tx, logs_tx, cancel_rx)
+                    .await
+                    .unwrap();
+                progress.await.unwrap();
                 logs.await.unwrap();
             }
         })

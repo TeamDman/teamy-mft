@@ -23,6 +23,7 @@ use crate::query::BatchLookupRequest;
 use crate::query::QueryPlan;
 use crate::query::QueryResultRow;
 pub use crate::sync::SyncPlan;
+use crate::sync::SyncProgressEvent;
 use std::cmp::Ordering;
 use std::time::Duration;
 use teamy_cancellation::CancellationScope;
@@ -115,18 +116,41 @@ pub fn query_batch_stream(
 pub fn sync(
     config: &MachineConfig,
     request: SyncPlan,
+    progress: vox::Tx<SyncProgressEvent>,
     logs: vox::Tx<DaemonLogWireEvent>,
     cancel: &CancellationScope,
 ) -> eyre::Result<()> {
     cancel.bail_if_cancelled()?;
     with_client(config, "sync", move |client| {
-        sync_with_client(client, request, logs, cancel)
+        sync_with_client(client, request, progress, logs, cancel)
     })
+}
+
+/// Async variant of [`sync`] for callers already running inside a Tokio runtime (such as the
+/// inline Ratatui sync progress runner).
+///
+/// # Errors
+///
+/// Returns an error if the daemon transport cannot be reached or the call fails outside
+/// the daemon's structured machine error contract.
+pub async fn sync_async(
+    config: &MachineConfig,
+    request: SyncPlan,
+    progress: vox::Tx<SyncProgressEvent>,
+    logs: vox::Tx<DaemonLogWireEvent>,
+    cancel: &CancellationScope,
+) -> eyre::Result<()> {
+    cancel.bail_if_cancelled()?;
+    with_client_async(config, "sync", move |client| {
+        sync_with_client(client, request, progress, logs, cancel)
+    })
+    .await
 }
 
 pub(super) async fn sync_with_client(
     client: MachineDaemonRpcClient,
     request: SyncPlan,
+    progress: vox::Tx<SyncProgressEvent>,
     logs: vox::Tx<DaemonLogWireEvent>,
     cancel: &CancellationScope,
 ) -> Result<(), vox::VoxError<MachineError>> {
@@ -134,7 +158,7 @@ pub(super) async fn sync_with_client(
         .bail_if_cancelled()
         .map_err(|error| vox::VoxError::User(Box::new(error.into())))?;
     let (cancel_tx, cancel_rx) = vox::channel::<u8>();
-    let sync = client.sync(request, logs, cancel_rx);
+    let sync = client.sync(request, progress, logs, cancel_rx);
     tokio::pin!(sync);
     tokio::select! {
         biased;
@@ -329,31 +353,41 @@ where
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    runtime.block_on(with_client_async(config, rpc_method, f))
+}
+
+async fn with_client_async<F, Fut, T>(
+    config: &MachineConfig,
+    rpc_method: &'static str,
+    f: F,
+) -> eyre::Result<T>
+where
+    F: FnOnce(MachineDaemonRpcClient) -> Fut,
+    Fut: std::future::Future<Output = Result<T, vox::VoxError<MachineError>>>,
+{
     let addr = format!("local://{}", config.pipe_name);
-    runtime.block_on(async move {
-        let connect_span = tracing::info_span!(
-            "daemon_ipc_connect",
-            rpc_method,
-            service_name = %config.service_name,
-            pipe_name = %config.pipe_name,
-            timeout_ms = DAEMON_CONNECT_TIMEOUT.as_millis()
-        );
-        let client: MachineDaemonRpcClient = async {
-            vox::connect_lane::<MachineDaemonRpcClient>(&addr)
-                .connect_timeout(DAEMON_CONNECT_TIMEOUT)
-                .wait_for_service(DAEMON_CONNECT_TIMEOUT)
-                .await
-        }
-        .instrument(connect_span)
-        .await
-        .map_err(|error| eyre::eyre!("Failed connecting to daemon at {addr}: {error}"))?;
-        let call_span = tracing::info_span!("daemon_ipc_call", rpc_method);
-        match f(client).instrument(call_span).await {
-            Ok(value) => Ok(value),
-            Err(vox::VoxError::User(error)) => Err(machine_error_report(&error)),
-            Err(error) => Err(eyre::eyre!("Daemon RPC call failed: {error}")),
-        }
-    })
+    let connect_span = tracing::info_span!(
+        "daemon_ipc_connect",
+        rpc_method,
+        service_name = %config.service_name,
+        pipe_name = %config.pipe_name,
+        timeout_ms = DAEMON_CONNECT_TIMEOUT.as_millis()
+    );
+    let client: MachineDaemonRpcClient = async {
+        vox::connect_lane::<MachineDaemonRpcClient>(&addr)
+            .connect_timeout(DAEMON_CONNECT_TIMEOUT)
+            .wait_for_service(DAEMON_CONNECT_TIMEOUT)
+            .await
+    }
+    .instrument(connect_span)
+    .await
+    .map_err(|error| eyre::eyre!("Failed connecting to daemon at {addr}: {error}"))?;
+    let call_span = tracing::info_span!("daemon_ipc_call", rpc_method);
+    match f(client).instrument(call_span).await {
+        Ok(value) => Ok(value),
+        Err(vox::VoxError::User(error)) => Err(machine_error_report(&error)),
+        Err(error) => Err(eyre::eyre!("Daemon RPC call failed: {error}")),
+    }
 }
 
 fn ping_without_restart(config: &MachineConfig) -> eyre::Result<PingResponse> {

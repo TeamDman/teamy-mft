@@ -14,6 +14,8 @@ use eyre::Context;
 use eyre::bail;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::time::Duration;
+use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use tracing::info_span;
 use zerotrie::ZeroTriePerfectHash;
@@ -39,9 +41,10 @@ impl SearchIndexSerializationTables {
         clippy::too_many_lines,
         reason = "collect builds all correlated index tables in a single row pass"
     )]
-    pub(super) fn collect(
+    pub(super) fn collect_with_progress(
         rows: &[SearchIndexPathRow],
         cancel: Option<&CancellationScope>,
+        on_progress: &mut dyn FnMut(u64, u64, Option<&'static str>),
     ) -> eyre::Result<Self> {
         let mut segment_ids_by_display = HashMap::<String, u32>::new();
         let mut segment_entries = Vec::<(String, String)>::new();
@@ -54,6 +57,10 @@ impl SearchIndexSerializationTables {
         let mut path_nodes = Vec::<SearchIndexNodeRecord>::new();
         let mut terminals = Vec::<SearchIndexTerminalRecord>::with_capacity(rows.len());
         let mut frn_entries = Vec::<(u64, u32)>::new();
+
+        let total_rows = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+        on_progress(0, total_rows, Some("indexing rows"));
+        let mut last_report = Instant::now();
 
         for (row_number, row) in rows.iter().enumerate() {
             if row_number.is_multiple_of(256)
@@ -146,8 +153,21 @@ impl SearchIndexSerializationTables {
                 modified_unix_ms: row.modified_unix_ms,
                 size_bytes: row.size_bytes,
             });
+
+            if row_number.is_multiple_of(8_192) {
+                let now = Instant::now();
+                if now.duration_since(last_report) >= Duration::from_millis(60) {
+                    last_report = now;
+                    on_progress(
+                        u64::try_from(row_number + 1).unwrap_or(total_rows),
+                        total_rows,
+                        Some("indexing rows"),
+                    );
+                }
+            }
         }
 
+        on_progress(total_rows, total_rows, Some("sorting postings"));
         frn_entries.sort_unstable();
 
         for row_ids in extension_postings_by_suffix.values_mut() {
@@ -162,12 +182,14 @@ impl SearchIndexSerializationTables {
         if let Some(cancel) = cancel {
             cancel.bail_if_cancelled()?;
         }
+        on_progress(total_rows, total_rows, Some("building segment trie"));
         let (trie_bytes, segment_ids_by_normalized) =
             Self::build_trie_and_postings(segment_ids_by_normalized_map);
 
         if let Some(cancel) = cancel {
             cancel.bail_if_cancelled()?;
         }
+        on_progress(total_rows, total_rows, Some("building token trie"));
         let (bracketed_token_trie_bytes, bracketed_token_postings) =
             Self::build_trie_and_postings(bracketed_token_postings_map);
 

@@ -250,7 +250,9 @@ impl LiveDriveState {
         self.validate_journal(&journal)?;
         let batch =
             journal.read_available_since(self.cursor.next_usn, self.cursor.journal_id, cancel)?;
-        let events = self.apply_batch(batch, cancel, |frn| journal.read_file_record(frn))?;
+        let events = self.apply_batch(batch, cancel, |frn| {
+            journal.read_file_record_with_cancel(frn, cancel)
+        })?;
         let mut memo = FxHashMap::default();
         let mut observed = Vec::with_capacity(events.len());
         for event in events {
@@ -287,7 +289,9 @@ impl LiveDriveState {
         self.validate_journal(&journal)?;
         let batch =
             journal.read_available_since(self.cursor.next_usn, self.cursor.journal_id, cancel)?;
-        self.apply_batch(batch, cancel, |frn| journal.read_file_record(frn))?;
+        self.apply_batch(batch, cancel, |frn| {
+            journal.read_file_record_with_cancel(frn, cancel)
+        })?;
         Ok(())
     }
 

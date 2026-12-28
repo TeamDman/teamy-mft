@@ -28,7 +28,10 @@ use crate::query::QueryScope;
 use crate::query::resolve_query_scopes;
 use crate::query::visit_drive_batch_lookup_hits;
 use crate::query::visit_drive_search_index_rows;
+use crate::sync::SyncDrivePhase;
 use crate::sync::SyncPlan;
+use crate::sync::SyncProgressEvent;
+use crate::sync::SyncProgressReporter;
 use crate::sync::SyncRequest;
 use crate::windows_utils::string::EasyPCWSTR;
 use crossbeam_channel::Receiver;
@@ -176,6 +179,7 @@ enum DaemonWorkerCommand {
     Sync {
         sync_plan: SyncPlan,
         correlation_id: CorrelationId,
+        progress: SyncProgressReporter,
         cancel: CancellationScope,
         response: oneshot::Sender<Result<(), MachineError>>,
     },
@@ -757,6 +761,7 @@ impl DaemonWorker {
         &self,
         sync_plan: SyncPlan,
         correlation_id: CorrelationId,
+        progress: SyncProgressReporter,
         cancel: CancellationScope,
     ) -> Result<(), MachineError> {
         cancel.bail_if_cancelled()?;
@@ -765,6 +770,7 @@ impl DaemonWorker {
             .send(DaemonWorkerCommand::Sync {
                 sync_plan,
                 correlation_id,
+                progress,
                 cancel,
                 response,
             })
@@ -1001,6 +1007,7 @@ fn run_daemon_worker(
             Ok(DaemonWorkerCommand::Sync {
                 sync_plan,
                 correlation_id,
+                progress,
                 cancel,
                 response,
             }) => {
@@ -1037,7 +1044,7 @@ fn run_daemon_worker(
                 );
                 let result = {
                     let _entered = span.enter();
-                    run_daemon_worker_sync(state, sync_plan, &cancel).or_else(|error| {
+                    run_daemon_worker_sync(state, sync_plan, &progress, &cancel).or_else(|error| {
                         cancel.bail_if_cancelled()?;
                         Err(error)
                     })
@@ -1156,13 +1163,14 @@ fn publish_worker_status(
 fn run_daemon_worker_sync(
     state: &mut DaemonRuntimeState,
     request: SyncPlan,
+    progress: &SyncProgressReporter,
     cancel: &CancellationScope,
 ) -> Result<(), MachineError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| MachineError::degraded(error.to_string()))?;
-    runtime.block_on(state.sync(request, cancel))
+    runtime.block_on(state.sync(request, progress, cancel))
 }
 
 fn query_published_drive(
@@ -1258,6 +1266,7 @@ impl DaemonRuntimeState {
     async fn sync(
         &mut self,
         request: SyncPlan,
+        progress: &SyncProgressReporter,
         cancel: &CancellationScope,
     ) -> Result<(), MachineError> {
         cancel.bail_if_cancelled()?;
@@ -1304,7 +1313,7 @@ impl DaemonRuntimeState {
                 parallel: request.parallel,
                 console_pid: self.console_pid,
             }
-            .execute(cancel)
+            .execute_with_progress(progress, true, cancel)
             .await
             .map_err(|error| MachineError::degraded(error.to_string()))?;
 
@@ -1319,22 +1328,51 @@ impl DaemonRuntimeState {
                 self.drives.remove(&drive);
                 self.degraded.remove(&drive);
             }
-            for &drive in &sync_result.live_drives {
-                cancel.bail_if_cancelled()?;
-                let start = Instant::now();
-                info!(%drive, "Replaying USN journal changes since the cached snapshot");
-                self.refresh_drive(drive, cancel)?;
-                info!(
-                    %drive,
-                    elapsed_ms = start.elapsed().as_millis(),
-                    "USN journal replay finished"
-                );
-                self.drive_mut(drive)?
-                    .flush_published(cancel)
-                    .map_err(|error| MachineError::degraded(error.to_string()))?;
-            }
+            self.replay_live_drives_after_sync(&sync_result.live_drives, progress, cancel)?;
         }
 
+        Ok(())
+    }
+
+    fn replay_live_drives_after_sync(
+        &mut self,
+        live_drives: &[DriveLetter],
+        progress: &SyncProgressReporter,
+        cancel: &CancellationScope,
+    ) -> Result<(), MachineError> {
+        for &drive in live_drives {
+            cancel.bail_if_cancelled()?;
+            let start = Instant::now();
+            progress.emit_phase(
+                drive,
+                SyncDrivePhase::ReplayingUsn,
+                Some(String::from("catching up USN journal")),
+            );
+            info!(%drive, "Replaying USN journal changes since the cached snapshot");
+            if let Err(error) = self.refresh_drive(drive, cancel) {
+                progress.emit_phase(drive, SyncDrivePhase::Failed, Some(error.message.clone()));
+                return Err(error);
+            }
+            info!(
+                %drive,
+                elapsed_ms = start.elapsed().as_millis(),
+                "USN journal replay finished"
+            );
+            progress.emit_phase(
+                drive,
+                SyncDrivePhase::ReplayingUsn,
+                Some(String::from("flushing live overlay")),
+            );
+            if let Err(error) = self
+                .drive_mut(drive)?
+                .flush_published(cancel)
+                .map_err(|error| MachineError::degraded(error.to_string()))
+            {
+                progress.emit_phase(drive, SyncDrivePhase::Failed, Some(error.message.clone()));
+                return Err(error);
+            }
+            progress.emit_phase(drive, SyncDrivePhase::Completed, None);
+        }
         Ok(())
     }
 
@@ -1824,11 +1862,25 @@ impl MachineDaemonRpc for MachineDaemonService {
     async fn sync(
         &self,
         sync_plan: SyncPlan,
+        progress: vox::Tx<SyncProgressEvent>,
         logs: vox::Tx<crate::machine::daemon_log::DaemonLogWireEvent>,
         mut cancel: vox::Rx<u8>,
     ) -> Result<(), MachineError> {
         let correlation_id = next_correlation_id("sync");
         let log_forwarder = spawn_correlation_log_forwarder(correlation_id.clone(), logs);
+        let (progress_tx, mut progress_rx) =
+            tokio::sync::mpsc::unbounded_channel::<SyncProgressEvent>();
+        let progress_forwarder = tokio::spawn(async move {
+            while let Some(event) = progress_rx.recv().await {
+                if progress.send(event).await.is_err() {
+                    break;
+                }
+            }
+            let _ = progress.close(Vec::default().into()).await;
+        });
+        let progress_reporter = SyncProgressReporter::new(move |event| {
+            let _ = progress_tx.send(event);
+        });
         let worker = self.worker.clone();
         let span = tracing::info_span!(
             "daemon_rpc",
@@ -1857,8 +1909,12 @@ impl MachineDaemonRpc for MachineDaemonService {
                             "Starting daemon sync"
                         );
                     }
-                    let sync =
-                        worker.sync(sync_plan.clone(), correlation_id, request_cancel.clone());
+                    let sync = worker.sync(
+                        sync_plan.clone(),
+                        correlation_id,
+                        progress_reporter,
+                        request_cancel.clone(),
+                    );
                     tokio::pin!(sync);
                     let result = tokio::select! {
                         biased;
@@ -1903,6 +1959,7 @@ impl MachineDaemonRpc for MachineDaemonService {
                     }
                 });
         let response = request.instrument(span).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), progress_forwarder).await;
         stop_log_forwarder(log_forwarder).await;
         response
     }
@@ -2612,11 +2669,15 @@ mod tests {
                 drive_letter_pattern: "D".parse()?,
                 ..SyncPlan::default()
             };
+            let (progress, _progress_rx) = vox::channel();
             let (logs, _logs_rx) = vox::channel();
             let first_client = client.clone();
             let first_plan = plan.clone();
             let (client_signal, sync) = scope.with_async_child_scope(|client_cancel| async move {
-                eyre::Ok(sync_with_client(first_client, first_plan, logs, &client_cancel).await)
+                eyre::Ok(
+                    sync_with_client(first_client, first_plan, progress, logs, &client_cancel)
+                        .await,
+                )
             });
             let sync = tokio::spawn(sync);
             let first_rx = rx.clone();
@@ -2639,6 +2700,7 @@ mod tests {
                 matches!(error, vox::VoxError::User(error) if error.kind == MachineErrorKind::Cancelled)
             );
 
+            let (progress, _followup_progress_rx) = vox::channel();
             let (logs, _followup_logs_rx) = vox::channel();
             let finish = tokio::task::spawn_blocking(move || {
                 let DaemonWorkerCommand::Sync { cancel, response, .. } = rx.recv_timeout(budget)?
@@ -2649,7 +2711,11 @@ mod tests {
                 response.send(Ok(())).unwrap();
                 eyre::Ok(())
             });
-            tokio::time::timeout(budget, sync_with_client(client, plan, logs, &scope)).await??;
+            tokio::time::timeout(
+                budget,
+                sync_with_client(client, plan, progress, logs, &scope),
+            )
+            .await??;
             finish.await??;
             Ok(())
         }).await

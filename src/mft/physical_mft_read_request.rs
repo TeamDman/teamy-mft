@@ -17,6 +17,8 @@ use humansize::BINARY;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
+use std::time::Duration;
+use std::time::Instant;
 use teamy_uom_extensions::HumanInformationExt;
 use tracing::info;
 use tracing::info_span;
@@ -63,6 +65,20 @@ impl PhysicalMftReadRequest {
     /// Returns planning, read, seek or writer errors. Failure can leave partial output.
     #[instrument(skip_all, fields(drive_letter = %self.drive_letter))]
     pub fn execute(self, writer: &mut (impl Write + Seek)) -> eyre::Result<()> {
+        self.execute_with_progress(writer, |_, _| {})
+    }
+
+    /// Stream the logical MFT into a seekable writer while reporting `(written_bytes, total_bytes)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns planning, read, seek or writer errors. Failure can leave partial output.
+    #[instrument(skip_all, fields(drive_letter = %self.drive_letter))]
+    pub fn execute_with_progress(
+        self,
+        writer: &mut (impl Write + Seek),
+        on_progress: impl FnMut(u64, u64),
+    ) -> eyre::Result<()> {
         let volume_path = format!(r"\\.\{}:", self.drive_letter).easy_pcwstr()?;
         let logical = self.prepare_logical_plan()?;
         let chunk_size = Information::new::<mebibyte>(1);
@@ -80,7 +96,7 @@ impl PhysicalMftReadRequest {
         };
         let count = physical.len();
         let size = logical.total_logical_size();
-        Self::write_plan(physical, &volume_path, writer)?;
+        Self::write_plan_with_progress(physical, &volume_path, writer, on_progress)?;
         info!(drive = %self.drive_letter, physical_requests = count, logical_size_bytes = size.get::<byte>(), logical_size_human = size.format_human(BINARY), "Streamed MFT to writer");
         Ok(())
     }
@@ -146,10 +162,20 @@ impl PhysicalMftReadRequest {
         Ok(logical_read_plan)
     }
 
+    #[cfg(test)]
     pub(crate) fn write_plan(
         physical: PhysicalReadPlan<'_>,
         source: impl windows::core::Param<windows::core::PCWSTR>,
         writer: &mut (impl Write + Seek),
+    ) -> eyre::Result<()> {
+        Self::write_plan_with_progress(physical, source, writer, |_, _| {})
+    }
+
+    pub(crate) fn write_plan_with_progress(
+        physical: PhysicalReadPlan<'_>,
+        source: impl windows::core::Param<windows::core::PCWSTR>,
+        writer: &mut (impl Write + Seek),
+        mut on_progress: impl FnMut(u64, u64),
     ) -> eyre::Result<()> {
         let max_in_flight = PhysicalReader::configured_max_in_flight_io()?;
         let logical = physical.logical_plan();
@@ -181,11 +207,6 @@ impl PhysicalMftReadRequest {
             }
             logical_end = logical_end.max(end);
         }
-        let mut written = 0usize;
-        PhysicalReader::try_new(source, physical, max_in_flight)?.read_each(|entry| {
-            written += entry.write(writer)?;
-            Ok(())
-        })?;
         let expected = logical
             .segments
             .iter()
@@ -196,6 +217,20 @@ impl PhysicalMftReadRequest {
                 LogicalFileSegmentKind::Sparse => 0,
             })
             .sum::<usize>();
+        let expected_u64 = u64::try_from(expected).unwrap_or(u64::MAX);
+        on_progress(0, expected_u64);
+        let mut last_report = Instant::now();
+        let mut written = 0usize;
+        PhysicalReader::try_new(source, physical, max_in_flight)?.read_each(|entry| {
+            written += entry.write(writer)?;
+            let now = Instant::now();
+            if now.duration_since(last_report) >= Duration::from_millis(60) || written >= expected {
+                last_report = now;
+                on_progress(u64::try_from(written).unwrap_or(u64::MAX), expected_u64);
+            }
+            Ok(())
+        })?;
+        on_progress(u64::try_from(written).unwrap_or(u64::MAX), expected_u64);
         eyre::ensure!(
             written == expected,
             "Incomplete streamed MFT: wrote {written} of {expected} physical bytes"

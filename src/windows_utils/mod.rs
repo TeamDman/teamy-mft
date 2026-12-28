@@ -32,5 +32,6 @@ pub mod log;
 pub mod module;
 pub mod storage;
 pub mod string;
+pub mod system;
 pub mod tray;
 pub mod window;

@@ -8,6 +8,7 @@
     reason = "Windows USN journal IOCTL interop requires raw pointer and integer conversion boilerplate"
 )]
 
+mod file_record_decode_outcome;
 mod journal_cursor;
 mod usn_event;
 mod usn_read_batch;

@@ -11,17 +11,22 @@
 use super::JournalCursor;
 use super::RELEVANT_REASON_MASK;
 use super::UsnReadBatch;
+use super::file_record_decode_outcome::FileRecordDecodeOutcome;
 use crate::cli::RecoveryCommand;
 use crate::domain::DriveLetter;
+use crate::mft::fast_fixup::FixupState;
+use crate::mft::fast_fixup::apply_fixup_in_place;
 use crate::mft::mft_record_reference::MftRecordReference;
 use crate::search_index::IndexedFileRecord;
 use crate::windows_utils::string::EasyPCWSTR;
 use eyre::Context;
 use std::sync::OnceLock;
+use std::time::Duration;
 use teamy_cancellation::CancellationScope;
 use tracing::debug;
 use tracing::debug_span;
 use tracing::instrument;
+use tracing::warn;
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::Foundation::ERROR_HANDLE_EOF;
 use windows::Win32::Foundation::ERROR_JOURNAL_NOT_ACTIVE;
@@ -54,6 +59,12 @@ use windows::core::Owned;
 
 const JOURNAL_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_NTFS_FILE_RECORD_BYTES: usize = 1024 * 1024;
+const FILE_RECORD_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    Duration::from_millis(15),
+    Duration::from_millis(30),
+];
 
 /// Owns a volume handle used for journal reads and targeted NTFS record reconciliation.
 /// File references passed to it include the sequence number so reused records are rejected.
@@ -134,46 +145,82 @@ impl VolumeUsnJournalHandle {
 
     /// Read all resident filename links for one current NTFS file identity.
     ///
-    /// Missing/deleted records and record-number reuse return `None`; journal
-    /// deletion events retain the historical links already present in the graph.
+    /// Missing/deleted records, zeroed unallocated slots, and record-number reuse return `None`;
+    /// journal deletion events retain the historical links already present in the graph.
+    /// Retries boundedly on transient torn reads and accepts confirmed dirty in-memory cached
+    /// `$Mft` records whose USA header has not yet been flushed by `ntfs.sys`.
     ///
     /// # Errors
     ///
     /// Returns an error for failed native reads, invalid output bounds or records
-    /// whose complete filename links cannot be decoded safely.
+    /// whose complete filename links cannot be decoded safely after retries.
     pub fn read_file_record(&self, frn: u64) -> eyre::Result<Option<IndexedFileRecord>> {
-        let record_bytes = if let Some(&length) = self.file_record_bytes.get() {
-            length
-        } else {
-            let mut volume = NTFS_VOLUME_DATA_BUFFER::default();
-            let mut returned = 0;
-            unsafe {
-                DeviceIoControl(
-                    *self.handle,
-                    FSCTL_GET_NTFS_VOLUME_DATA,
-                    None,
-                    0,
-                    Some(std::ptr::from_mut(&mut volume).cast()),
-                    u32::try_from(size_of::<NTFS_VOLUME_DATA_BUFFER>())?,
-                    Some(&mut returned),
-                    None,
-                )
-            }
-            .wrap_err_with(|| {
-                format!("Failed reading NTFS record size for {}", self.drive_letter)
-            })?;
-            eyre::ensure!(
-                usize::try_from(returned)? >= size_of::<NTFS_VOLUME_DATA_BUFFER>(),
-                "Truncated NTFS volume data response"
-            );
-            let length = usize::try_from(volume.BytesPerFileRecordSegment)?;
-            eyre::ensure!(
-                (0x30..=MAX_NTFS_FILE_RECORD_BYTES).contains(&length),
-                "Unsupported NTFS file record size {length}"
-            );
-            let _ = self.file_record_bytes.set(length);
-            length
-        };
+        self.read_file_record_inner(frn, None)
+    }
+
+    /// Cooperative-cancellation variant of [`Self::read_file_record`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for cancellation, failed native reads, invalid output bounds or
+    /// records whose complete filename links cannot be decoded safely after retries.
+    pub fn read_file_record_with_cancel(
+        &self,
+        frn: u64,
+        cancel: &CancellationScope,
+    ) -> eyre::Result<Option<IndexedFileRecord>> {
+        self.read_file_record_inner(frn, Some(cancel))
+    }
+
+    fn read_file_record_inner(
+        &self,
+        frn: u64,
+        cancel: Option<&CancellationScope>,
+    ) -> eyre::Result<Option<IndexedFileRecord>> {
+        let record_bytes = self.file_record_bytes()?;
+        Self::read_file_record_with_retries(
+            self.drive_letter,
+            frn,
+            cancel,
+            &FILE_RECORD_RETRY_DELAYS,
+            || self.read_file_record_raw(frn, record_bytes),
+            std::thread::sleep,
+        )
+    }
+
+    fn file_record_bytes(&self) -> eyre::Result<usize> {
+        if let Some(&length) = self.file_record_bytes.get() {
+            return Ok(length);
+        }
+        let mut volume = NTFS_VOLUME_DATA_BUFFER::default();
+        let mut returned = 0;
+        unsafe {
+            DeviceIoControl(
+                *self.handle,
+                FSCTL_GET_NTFS_VOLUME_DATA,
+                None,
+                0,
+                Some(std::ptr::from_mut(&mut volume).cast()),
+                u32::try_from(size_of::<NTFS_VOLUME_DATA_BUFFER>())?,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .wrap_err_with(|| format!("Failed reading NTFS record size for {}", self.drive_letter))?;
+        eyre::ensure!(
+            usize::try_from(returned)? >= size_of::<NTFS_VOLUME_DATA_BUFFER>(),
+            "Truncated NTFS volume data response"
+        );
+        let length = usize::try_from(volume.BytesPerFileRecordSegment)?;
+        eyre::ensure!(
+            (0x30..=MAX_NTFS_FILE_RECORD_BYTES).contains(&length),
+            "Unsupported NTFS file record size {length}"
+        );
+        let _ = self.file_record_bytes.set(length);
+        Ok(length)
+    }
+
+    fn read_file_record_raw(&self, frn: u64, record_bytes: usize) -> eyre::Result<Option<Vec<u8>>> {
         let mut input = NTFS_FILE_RECORD_INPUT_BUFFER {
             FileReferenceNumber: i64::try_from(frn & MftRecordReference::RECORD_NUMBER_MASK)?,
         };
@@ -217,7 +264,8 @@ impl VolumeUsnJournalHandle {
             returned <= output.len(),
             "NTFS file record response exceeds output buffer"
         );
-        Self::decode_file_record_output(frn, &output[..returned])
+        output.truncate(returned);
+        Ok(Some(output))
     }
 
     /// # Errors
@@ -403,37 +451,302 @@ This usually means the volume does not expose an NTFS USN journal or the volume 
 }
 
 impl VolumeUsnJournalHandle {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps retry backoff, dirty-cache confirmation, cancellation, and diagnostics in one loop"
+    )]
+    pub(super) fn read_file_record_with_retries(
+        drive_letter: DriveLetter,
+        requested_frn: u64,
+        cancel: Option<&CancellationScope>,
+        retry_delays: &[Duration],
+        mut read_once: impl FnMut() -> eyre::Result<Option<Vec<u8>>>,
+        mut sleep: impl FnMut(Duration),
+    ) -> eyre::Result<Option<IndexedFileRecord>> {
+        let total_attempts = retry_delays.len() + 1;
+        let mut last_dirty: Option<(Vec<u8>, u64, IndexedFileRecord)> = None;
+        let mut last_error: Option<eyre::Report> = None;
+
+        for attempt in 1..=total_attempts {
+            if let Some(cancel) = cancel {
+                cancel.bail_if_cancelled()?;
+            }
+            let Some(response) = read_once()? else {
+                return Ok(None);
+            };
+            match Self::classify_file_record_output(requested_frn, &response) {
+                FileRecordDecodeOutcome::NotFoundOrReused => return Ok(None),
+                FileRecordDecodeOutcome::Decoded(record) => {
+                    if attempt > 1 {
+                        debug!(
+                            drive = %drive_letter,
+                            frn = requested_frn,
+                            attempt,
+                            "Recovered native NTFS file record after retry"
+                        );
+                    }
+                    return Ok(Some(record));
+                }
+                FileRecordDecodeOutcome::DirtyCachedCandidate {
+                    record,
+                    raw_record,
+                    lsn,
+                } => {
+                    if let Some((prev_raw, prev_lsn, _)) = &last_dirty
+                        && (*prev_raw == raw_record || lsn >= *prev_lsn)
+                    {
+                        debug!(
+                            drive = %drive_letter,
+                            frn = requested_frn,
+                            attempt,
+                            lsn,
+                            stable_bytes = (*prev_raw == raw_record),
+                            "Accepted dirty in-memory cached NTFS file record with stale USA"
+                        );
+                        return Ok(Some(record));
+                    }
+                    last_dirty = Some((raw_record, lsn, record));
+                }
+                FileRecordDecodeOutcome::FatalError(error) => {
+                    return Err(error).wrap_err_with(|| {
+                        format!(
+                            "Failed decoding NTFS file record {requested_frn:#x} (ordinal {}, seq {}) on drive {drive_letter}",
+                            requested_frn & MftRecordReference::RECORD_NUMBER_MASK,
+                            requested_frn >> 48,
+                        )
+                    });
+                }
+                FileRecordDecodeOutcome::RetryableError(error) => {
+                    debug!(
+                        drive = %drive_letter,
+                        frn = requested_frn,
+                        attempt,
+                        total_attempts,
+                        error = %error,
+                        "Retrying native NTFS file record read after transient decode/fixup failure"
+                    );
+                    last_error = Some(error);
+                }
+            }
+
+            if let Some(&delay) = retry_delays.get(attempt - 1) {
+                if let Some(cancel) = cancel {
+                    cancel.bail_if_cancelled()?;
+                }
+                sleep(delay);
+                if let Some(cancel) = cancel {
+                    cancel.bail_if_cancelled()?;
+                }
+            }
+        }
+
+        if let Some((_, lsn, record)) = last_dirty {
+            debug!(
+                drive = %drive_letter,
+                frn = requested_frn,
+                lsn,
+                attempts = total_attempts,
+                "Accepted structurally valid dirty cached NTFS file record on final retry"
+            );
+            return Ok(Some(record));
+        }
+
+        let ordinal = requested_frn & MftRecordReference::RECORD_NUMBER_MASK;
+        let sequence = requested_frn >> 48;
+        let error = last_error.unwrap_or_else(|| {
+            eyre::eyre!("Native NTFS file record read failed without a detailed error")
+        });
+        warn!(
+            drive = %drive_letter,
+            frn = requested_frn,
+            ordinal,
+            sequence,
+            attempts = total_attempts,
+            error = %error,
+            "Exhausted retries reading native NTFS file record"
+        );
+        Err(error).wrap_err_with(|| {
+            format!(
+                "Failed reading NTFS file record {requested_frn:#x} (ordinal {ordinal}, seq {sequence}) on drive {drive_letter} after {total_attempts} attempts"
+            )
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn decode_file_record_output(
         requested_frn: u64,
         bytes: &[u8],
     ) -> eyre::Result<Option<IndexedFileRecord>> {
+        match Self::classify_file_record_output(requested_frn, bytes) {
+            FileRecordDecodeOutcome::NotFoundOrReused => Ok(None),
+            FileRecordDecodeOutcome::Decoded(record) => Ok(Some(record)),
+            FileRecordDecodeOutcome::DirtyCachedCandidate { .. } => {
+                Err(eyre::eyre!("Invalid NTFS file record sector fixups"))
+            }
+            FileRecordDecodeOutcome::RetryableError(error)
+            | FileRecordDecodeOutcome::FatalError(error) => Err(error),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps bounds, reuse, fixup, and dirty-cache classification visible in one ordered pipeline"
+    )]
+    pub(super) fn classify_file_record_output(
+        requested_frn: u64,
+        bytes: &[u8],
+    ) -> FileRecordDecodeOutcome {
         let record_offset = std::mem::offset_of!(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
-        eyre::ensure!(
-            bytes.len() >= record_offset,
-            "Truncated NTFS file record response header"
-        );
-        let returned_frn = u64::from_le_bytes(bytes[..8].try_into()?);
+        if bytes.len() < record_offset {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "Truncated NTFS file record response header"
+            ));
+        }
+        let Ok(returned_frn_bytes) = <[u8; 8]>::try_from(&bytes[..8]) else {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "Truncated NTFS file record reference number"
+            ));
+        };
+        let returned_frn = u64::from_le_bytes(returned_frn_bytes);
         let requested_ordinal = requested_frn & MftRecordReference::RECORD_NUMBER_MASK;
         let returned_ordinal = returned_frn & MftRecordReference::RECORD_NUMBER_MASK;
         // This IOCTL enumerates downward and can return a different in-use record.
         if returned_ordinal < requested_ordinal {
-            return Ok(None);
+            return FileRecordDecodeOutcome::NotFoundOrReused;
         }
-        eyre::ensure!(
-            returned_ordinal == requested_ordinal,
-            "NTFS returned a later file ordinal than requested"
-        );
-        let record_length = usize::try_from(u32::from_le_bytes(bytes[8..12].try_into()?))?;
-        let record_end = record_offset
-            .checked_add(record_length)
-            .ok_or_else(|| eyre::eyre!("NTFS file record output length overflow"))?;
-        let record_bytes = bytes
-            .get(record_offset..record_end)
-            .ok_or_else(|| eyre::eyre!("Truncated NTFS file record response payload"))?;
-        let (current_frn, record) = IndexedFileRecord::from_record_bytes(record_bytes)?;
-        if current_frn != requested_frn {
-            return Ok(None);
+        if returned_ordinal != requested_ordinal {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "NTFS returned a later file ordinal than requested"
+            ));
         }
-        Ok(Some(record))
+        let Ok(record_length_bytes) = <[u8; 4]>::try_from(&bytes[8..12]) else {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "Truncated NTFS file record length"
+            ));
+        };
+        let Ok(record_length) = usize::try_from(u32::from_le_bytes(record_length_bytes)) else {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "NTFS file record length does not fit usize"
+            ));
+        };
+        let Some(record_end) = record_offset.checked_add(record_length) else {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "NTFS file record output length overflow"
+            ));
+        };
+        let Some(record_bytes) = bytes.get(record_offset..record_end) else {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "Truncated NTFS file record response payload"
+            ));
+        };
+        if record_bytes.is_empty() {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "Empty NTFS file record response payload"
+            ));
+        }
+        // A completely zeroed MFT slot is unallocated / never initialized.
+        if record_bytes.iter().all(|&byte| byte == 0) {
+            return FileRecordDecodeOutcome::NotFoundOrReused;
+        }
+        if record_bytes.len() < 0x30 {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "NTFS file record header is truncated"
+            ));
+        }
+        if &record_bytes[..4] != b"FILE" {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "Invalid NTFS file record signature {:?} ({:02x?})",
+                String::from_utf8_lossy(&record_bytes[..4]),
+                &record_bytes[..4]
+            ));
+        }
+        // Check header identity (ordinal + sequence) BEFORE fixups, extension checks, or
+        // attribute decoding so a reused slot belonging to a different file never degrades replay.
+        let Some(header_frn) = IndexedFileRecord::header_frn_if_file_record(record_bytes) else {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "Failed reading NTFS file record header identity"
+            ));
+        };
+        if header_frn != requested_frn {
+            return FileRecordDecodeOutcome::NotFoundOrReused;
+        }
+
+        let Ok(alloc_bytes) = <[u8; 4]>::try_from(&record_bytes[0x1c..0x20]) else {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "Truncated NTFS file record allocated size"
+            ));
+        };
+        let Ok(allocated_size) = usize::try_from(u32::from_le_bytes(alloc_bytes)) else {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "NTFS file record allocated size overflow"
+            ));
+        };
+        if allocated_size < 512
+            || !allocated_size.is_multiple_of(512)
+            || allocated_size > record_bytes.len()
+        {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "Invalid NTFS file record allocated size {allocated_size}"
+            ));
+        }
+        let usa_words = usize::from(u16::from_le_bytes([record_bytes[6], record_bytes[7]]));
+        if usa_words != allocated_size / 512 + 1 {
+            return FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                "Invalid NTFS file record update sequence array size"
+            ));
+        }
+
+        let mut fixed = record_bytes[..allocated_size].to_vec();
+        match apply_fixup_in_place(&mut fixed) {
+            FixupState::Applied | FixupState::AlreadyApplied => {
+                match IndexedFileRecord::from_cached_record_bytes_without_fixups(&fixed) {
+                    Ok((current_frn, record)) => {
+                        if current_frn == requested_frn {
+                            FileRecordDecodeOutcome::Decoded(record)
+                        } else {
+                            FileRecordDecodeOutcome::NotFoundOrReused
+                        }
+                    }
+                    Err(error) => {
+                        if is_deterministic_unsupported_record_error(&error) {
+                            FileRecordDecodeOutcome::FatalError(error)
+                        } else {
+                            FileRecordDecodeOutcome::RetryableError(error)
+                        }
+                    }
+                }
+            }
+            FixupState::Invalid => {
+                // `FSCTL_GET_NTFS_FILE_RECORD` reads `$Mft` pages from the Windows Cache Manager,
+                // where `ntfs.sys` already reversed USA fixups and mutates dirty records in RAM
+                // without rewriting the header's USA until the lazy writer flushes to disk.
+                match IndexedFileRecord::from_cached_record_bytes_without_fixups(
+                    &record_bytes[..allocated_size],
+                ) {
+                    Ok((current_frn, record)) => {
+                        if current_frn == requested_frn {
+                            let lsn = IndexedFileRecord::record_lsn(record_bytes).unwrap_or(0);
+                            FileRecordDecodeOutcome::DirtyCachedCandidate {
+                                record,
+                                raw_record: record_bytes[..allocated_size].to_vec(),
+                                lsn,
+                            }
+                        } else {
+                            FileRecordDecodeOutcome::NotFoundOrReused
+                        }
+                    }
+                    Err(in_place_error) => FileRecordDecodeOutcome::RetryableError(eyre::eyre!(
+                        "Invalid NTFS file record sector fixups (in-place decode also failed: {in_place_error})"
+                    )),
+                }
+            }
+        }
     }
+}
+
+fn is_deterministic_unsupported_record_error(error: &eyre::Report) -> bool {
+    let message = error.to_string();
+    message.contains("received an extension record")
+        || message.contains("nonresident ATTRIBUTE_LIST")
+        || message.contains("external FILE_NAME")
 }

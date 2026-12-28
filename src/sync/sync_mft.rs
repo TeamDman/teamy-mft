@@ -1,6 +1,8 @@
 use crate::machine::DriveArtifactInfo;
 use crate::mft::PhysicalMftReadRequest;
 use crate::read::CancellableSeekWriter;
+use crate::sync::SyncDrivePhase;
+use crate::sync::SyncProgressReporter;
 use crate::windows_utils::elevation::enable_backup_privileges;
 use crate::windows_utils::elevation::ensure_elevated;
 use eyre::Context;
@@ -33,6 +35,28 @@ impl SyncMft {
         console_pid: Option<u32>,
         cancel: CancellationScope,
     ) -> eyre::Result<impl Stream<Item = eyre::Result<DriveArtifactInfo>> + 'a> {
+        Self::invoke_with_progress(
+            drive_infos,
+            parallel,
+            console_pid,
+            SyncProgressReporter::noop(),
+            cancel,
+        )
+    }
+
+    /// Sync MFT data from drives with concurrent streaming bounded by `parallel`, emitting
+    /// per-drive byte and flush progress to `progress`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if elevation fails or if reading/writing MFT data fails.
+    pub fn invoke_with_progress<'a>(
+        drive_infos: impl Iterator<Item = &'a DriveArtifactInfo> + Clone + 'a,
+        parallel: usize,
+        console_pid: Option<u32>,
+        progress: SyncProgressReporter,
+        cancel: CancellationScope,
+    ) -> eyre::Result<impl Stream<Item = eyre::Result<DriveArtifactInfo>> + 'a> {
         let drive_count = drive_infos.clone().count();
         if drive_count > 0 {
             ensure_elevated(console_pid)?;
@@ -51,26 +75,38 @@ impl SyncMft {
             drive_infos,
             concurrency,
             cancel,
-            |drive_info, cancel| {
-                let _span = info_span!(
-                    "stream_physical_mft_for_drive",
-                    drive = %drive_info.drive_letter
-                )
-                .entered();
-                Self::publish_snapshot(
+            move |drive_info, cancel| {
+                let drive = drive_info.drive_letter;
+                let _span = info_span!("stream_physical_mft_for_drive", drive = %drive).entered();
+                progress.emit_phase(drive, SyncDrivePhase::ReadingMft, None);
+                let result = Self::publish_snapshot(
                     &drive_info.mft_path,
                     &cancel,
                     |writer| {
                         PhysicalMftReadRequest {
-                            drive_letter: drive_info.drive_letter,
+                            drive_letter: drive,
                         }
-                        .execute(writer)
+                        .execute_with_progress(writer, |done, total| {
+                            progress.emit_progress(
+                                drive,
+                                SyncDrivePhase::ReadingMft,
+                                done,
+                                total,
+                                "bytes",
+                                None,
+                            );
+                        })
                     },
-                    |file| Ok(file.sync_all()?),
+                    |file| {
+                        progress.emit_phase(drive, SyncDrivePhase::FlushingMft, None);
+                        Ok(file.sync_all()?)
+                    },
                 )
-                .wrap_err_with(|| {
-                    format!("Failed streaming MFT for drive {}", drive_info.drive_letter)
-                })?;
+                .wrap_err_with(|| format!("Failed streaming MFT for drive {drive}"));
+                if let Err(error) = &result {
+                    progress.emit_phase(drive, SyncDrivePhase::Failed, Some(error.to_string()));
+                }
+                result?;
                 Ok(drive_info)
             },
         ))
@@ -86,20 +122,20 @@ impl SyncMft {
         concurrency: usize,
         cancel: CancellationScope,
         run_drive: F,
-    ) -> impl Stream<Item = eyre::Result<DriveArtifactInfo>> + 'a
+    ) -> impl Stream<Item = eyre::Result<DriveArtifactInfo>> + 'static
     where
         F: Fn(DriveArtifactInfo, CancellationScope) -> eyre::Result<DriveArtifactInfo>
             + Send
             + Sync
             + 'static,
     {
+        let owned_infos = drive_infos.cloned().collect::<Vec<_>>();
         let run_drive = Arc::new(run_drive);
-        stream::iter(drive_infos)
+        stream::iter(owned_infos)
             .map(move |drive_info| {
                 let cancel = cancel.clone();
                 let run_drive = Arc::clone(&run_drive);
                 async move {
-                    let drive_info = drive_info.clone();
                     let parent = tracing::Span::current();
                     tokio::task::spawn_blocking(move || -> eyre::Result<DriveArtifactInfo> {
                         let _parent = parent.enter();

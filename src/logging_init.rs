@@ -1,5 +1,7 @@
 use crate::cancellation::CancellationToken;
 use crate::cli::global_args::GlobalArgs;
+use crate::terminal::TerminalLoggingHandle;
+use crate::terminal::TerminalStderrMakeWriter;
 use chrono::Local;
 use color_eyre::owo_colors::OwoColorize;
 use eyre::bail;
@@ -62,6 +64,14 @@ impl fmt::Write for SourceLineWriter<'_, '_> {
 }
 
 static LOG_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+static TERMINAL_LOGGING: LazyLock<TerminalLoggingHandle> =
+    LazyLock::new(TerminalLoggingHandle::inactive);
+
+/// Return the process-wide handle linking the `stderr` tracing writer to an active inline TUI.
+#[must_use]
+pub fn terminal_logging_handle() -> TerminalLoggingHandle {
+    TERMINAL_LOGGING.clone()
+}
 
 #[derive(Debug, Default)]
 struct DaemonRemotePrettyFields {
@@ -433,7 +443,10 @@ pub fn init_logging(
         .with_file(cfg!(debug_assertions))
         .with_line_number(cfg!(debug_assertions))
         .with_target(true)
-        .with_writer(std::io::stderr.and(crate::windows_utils::log::LOG_BUFFER.clone()))
+        .with_writer(
+            TerminalStderrMakeWriter::new(terminal_logging_handle())
+                .and(crate::windows_utils::log::LOG_BUFFER.clone()),
+        )
         .event_format(SourceAwareEventFormat {
             source,
             inner: tracing_subscriber::fmt::format()

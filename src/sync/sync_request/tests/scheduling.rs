@@ -320,3 +320,72 @@ async fn ready_index_overlaps_a_blocking_acquisition_on_a_single_thread_runtime(
     assert_eq!(index_count.load(Ordering::SeqCst), 2);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cached_index_build_streams_granular_progress_phases() -> eyre::Result<()> {
+    use crate::sync::SyncDrivePhase;
+    use crate::sync::SyncProgressEvent;
+    use crate::sync::SyncProgressReporter;
+
+    CancellationToken::new()
+        .with_async_scope(|scope| async move {
+            let temp = tempfile::tempdir()?;
+            let info = DriveArtifactInfo::new(temp.path(), DriveLetter::C);
+            std::fs::write(&info.mft_path, crate::mft::sample_mft_records())?;
+            let request = SyncRequest {
+                sync_dir: temp.path().to_path_buf(),
+                drive_letters: vec![DriveLetter::C],
+                if_exists: IfExistsOutputBehaviour::Skip,
+                parallel: 1.into(),
+                console_pid: None,
+            };
+            let work = request.prepare()?;
+            let pool = request.build_index_pool()?;
+            let scheduler = AdaptiveSyncScheduler::new(1.into(), 1, 0, []);
+            let captured = Arc::new(Mutex::new(Vec::<SyncProgressEvent>::new()));
+            let sink_buf = Arc::clone(&captured);
+            let progress = SyncProgressReporter::new(move |event| {
+                sink_buf.lock().unwrap().push(event);
+            });
+            request
+                .execute_drives_with_scheduler(
+                    &work,
+                    &FxHashMap::default(),
+                    pool,
+                    scheduler,
+                    &progress,
+                    &scope,
+                )
+                .await?;
+
+            let phases = captured
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    SyncProgressEvent::DriveProgress {
+                        drive_letter,
+                        phase,
+                        ..
+                    } if *drive_letter == DriveLetter::C => Some(*phase),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            for expected in [
+                SyncDrivePhase::LoadingMft,
+                SyncDrivePhase::ApplyingFixups,
+                SyncDrivePhase::CollectingRecords,
+                SyncDrivePhase::ResolvingPaths,
+                SyncDrivePhase::EncodingState,
+                SyncDrivePhase::BuildingSearchIndex,
+                SyncDrivePhase::WritingSearchIndex,
+            ] {
+                assert!(
+                    phases.contains(&expected),
+                    "missing progress phase {expected:?}; observed phases: {phases:?}"
+                );
+            }
+            Ok(())
+        })
+        .await
+}

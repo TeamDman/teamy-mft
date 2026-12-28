@@ -6,18 +6,13 @@ use std::num::ParseIntError;
 use std::str::FromStr;
 
 /// A concurrency limit, with zero selecting the operation's automatic policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Facet, Arbitrary)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Facet, Arbitrary)]
 #[facet(opaque, proxy = usize)]
 #[repr(u8)]
 pub enum ParallelismLimit {
+    #[default]
     Automatic,
     Fixed(NonZeroUsize),
-}
-
-impl Default for ParallelismLimit {
-    fn default() -> Self {
-        Self::Fixed(NonZeroUsize::MIN)
-    }
 }
 
 impl From<usize> for ParallelismLimit {

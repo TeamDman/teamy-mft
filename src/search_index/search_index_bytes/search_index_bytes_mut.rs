@@ -4,10 +4,14 @@ use crate::search_index::IndexState;
 use crate::search_index::SearchIndexHeader;
 use crate::search_index::SearchIndexPathRow;
 use crate::search_index::format::SEARCH_INDEX_VERSION;
+use crate::sync::SyncDrivePhase;
+use crate::sync::SyncProgressReporter;
 use eyre::Context;
 use eyre::bail;
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
+use std::time::Instant;
 use teamy_cancellation::CancellableWriter;
 use teamy_cancellation::CancellationScope;
 use tracing::info_span;
@@ -100,17 +104,21 @@ impl SearchIndexBytesMut {
     /// Returns an error if the buffered rows cannot be serialized into the
     /// search-index byte format.
     pub fn into_inner(self) -> eyre::Result<Vec<u8>> {
-        self.serialize(None)
+        self.serialize(None, None)
     }
 
     pub(crate) fn into_inner_with_cancel(
         self,
         cancel: &CancellationScope,
     ) -> eyre::Result<Vec<u8>> {
-        self.serialize(Some(cancel))
+        self.serialize(Some(cancel), None)
     }
 
-    fn serialize(self, cancel: Option<&CancellationScope>) -> eyre::Result<Vec<u8>> {
+    fn serialize(
+        self,
+        cancel: Option<&CancellationScope>,
+        progress: Option<&SyncProgressReporter>,
+    ) -> eyre::Result<Vec<u8>> {
         if let Some(cancel) = cancel {
             cancel.bail_if_cancelled()?;
         }
@@ -125,23 +133,62 @@ impl SearchIndexBytesMut {
                 "Persisted graph drive does not match search index header"
             );
         }
+        let drive = self.header.drive_letter;
         let state_bytes = self
             .state
             .as_ref()
-            .map(|state| state.encode_inner(cancel))
+            .map(|state| {
+                state.encode_with_progress(cancel, &mut |done, total| {
+                    if let Some(progress) = progress {
+                        progress.emit_progress(
+                            drive,
+                            SyncDrivePhase::EncodingState,
+                            done,
+                            total,
+                            "records",
+                            None,
+                        );
+                    }
+                })
+            })
             .transpose()?
             .unwrap_or_default();
+        let row_count = self.rows.len();
         let tables = {
-            let _span =
-                info_span!("collect_search_index_tables", row_count = self.rows.len()).entered();
-            SearchIndexSerializationTables::collect(&self.rows, cancel)?
+            let _span = info_span!("collect_search_index_tables", row_count).entered();
+            SearchIndexSerializationTables::collect_with_progress(
+                &self.rows,
+                cancel,
+                &mut |done, total, detail| {
+                    if let Some(progress) = progress {
+                        progress.emit_progress(
+                            drive,
+                            SyncDrivePhase::BuildingSearchIndex,
+                            done,
+                            total,
+                            "rows",
+                            detail.map(str::to_owned),
+                        );
+                    }
+                },
+            )?
         };
         if let Some(cancel) = cancel {
             cancel.bail_if_cancelled()?;
         }
-        let _span =
-            info_span!("serialize_search_index_tables", row_count = self.rows.len()).entered();
-        let bytes = tables.into_bytes(self.header, self.rows.len(), &state_bytes)?;
+        if let Some(progress) = progress {
+            let total = u64::try_from(row_count).unwrap_or(u64::MAX);
+            progress.emit_progress(
+                drive,
+                SyncDrivePhase::BuildingSearchIndex,
+                total,
+                total,
+                "rows",
+                Some(String::from("serializing tables")),
+            );
+        }
+        let _span = info_span!("serialize_search_index_tables", row_count).entered();
+        let bytes = tables.into_bytes(self.header, row_count, &state_bytes)?;
         if let Some(cancel) = cancel {
             cancel.bail_if_cancelled()?;
         }
@@ -155,22 +202,25 @@ impl SearchIndexBytesMut {
     /// Returns an error if the output file cannot be created or written,
     /// or if the temporary file cannot be renamed into place.
     pub fn write_to_path(self, output_path: impl AsRef<Path>) -> eyre::Result<()> {
-        self.write_to_path_inner(output_path.as_ref(), None)
+        self.write_to_path_inner(output_path.as_ref(), None, None)
     }
 
-    pub(crate) fn write_to_path_with_cancel(
+    pub(crate) fn write_to_path_with_progress(
         self,
         output_path: &Path,
         cancel: &CancellationScope,
+        progress: &SyncProgressReporter,
     ) -> eyre::Result<()> {
-        self.write_to_path_inner(output_path, Some(cancel))
+        self.write_to_path_inner(output_path, Some(cancel), Some(progress))
     }
 
     fn write_to_path_inner(
         self,
         output_path: &Path,
         cancel: Option<&CancellationScope>,
+        progress: Option<&SyncProgressReporter>,
     ) -> eyre::Result<()> {
+        let drive = self.header.drive_letter;
         let row_count = self.rows.len();
         let bytes = {
             let _span = info_span!(
@@ -179,16 +229,59 @@ impl SearchIndexBytesMut {
                 output_path = %output_path.display(),
             )
             .entered();
-            self.serialize(cancel)?
+            self.serialize(cancel, progress)?
         };
+
+        let total_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if let Some(progress) = progress {
+            progress.emit_progress(
+                drive,
+                SyncDrivePhase::WritingSearchIndex,
+                0,
+                total_bytes,
+                "bytes",
+                None,
+            );
+        }
 
         Self::stage_and_rename(output_path, |file| {
             let mut writer = std::io::BufWriter::new(file);
-            if let Some(cancel) = cancel {
-                CancellableWriter::new(&mut writer, cancel).write_all(&bytes)?;
-                cancel.bail_if_cancelled()?;
-            } else {
-                writer.write_all(&bytes)?;
+            let mut written = 0u64;
+            let mut last_report = Instant::now();
+            for chunk in bytes.chunks(4 * 1024 * 1024) {
+                if let Some(cancel) = cancel {
+                    CancellableWriter::new(&mut writer, cancel).write_all(chunk)?;
+                    cancel.bail_if_cancelled()?;
+                } else {
+                    writer.write_all(chunk)?;
+                }
+                written = written.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+                if let Some(progress) = progress {
+                    let now = Instant::now();
+                    if now.duration_since(last_report) >= Duration::from_millis(60)
+                        || written >= total_bytes
+                    {
+                        last_report = now;
+                        progress.emit_progress(
+                            drive,
+                            SyncDrivePhase::WritingSearchIndex,
+                            written,
+                            total_bytes,
+                            "bytes",
+                            None,
+                        );
+                    }
+                }
+            }
+            if let Some(progress) = progress {
+                progress.emit_progress(
+                    drive,
+                    SyncDrivePhase::WritingSearchIndex,
+                    total_bytes,
+                    total_bytes,
+                    "bytes",
+                    Some(String::from("syncing & publishing")),
+                );
             }
             writer.flush()?;
             writer.get_ref().sync_all()?;

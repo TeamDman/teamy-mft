@@ -10,6 +10,8 @@ use crate::search_index::index_state_identity::INDEX_STATE_IDENTITY_LEN;
 use crate::search_index::index_state_identity::INDEX_STATE_MAGIC;
 use eyre::Context;
 use rustc_hash::FxHashMap;
+use std::time::Duration;
+use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 
 /// Replayable state published atomically with a base or overlay query index.
@@ -48,6 +50,14 @@ impl IndexState {
     }
 
     pub(super) fn encode_inner(&self, cancel: Option<&CancellationScope>) -> eyre::Result<Vec<u8>> {
+        self.encode_with_progress(cancel, &mut |_, _| {})
+    }
+
+    pub(super) fn encode_with_progress(
+        &self,
+        cancel: Option<&CancellationScope>,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> eyre::Result<Vec<u8>> {
         if let Some(cancel) = cancel {
             cancel.bail_if_cancelled()?;
         }
@@ -59,13 +69,13 @@ impl IndexState {
                 Self::write_journal(&mut bytes, snapshot.journal);
                 bytes.push(u8::from(snapshot.graph.drive_letter));
                 bytes.extend_from_slice(&snapshot.graph.root_frn.to_le_bytes());
-                Self::write_records(&mut bytes, snapshot.graph.records(), cancel)?;
+                Self::write_records(&mut bytes, snapshot.graph.records(), cancel, on_progress)?;
             }
             Self::Overlay(delta) => {
                 bytes.push(1);
                 bytes.extend_from_slice(delta.base_generation.as_bytes());
                 Self::write_journal(&mut bytes, delta.journal);
-                Self::write_records(&mut bytes, &delta.records, cancel)?;
+                Self::write_records(&mut bytes, &delta.records, cancel, on_progress)?;
             }
         }
         Ok(bytes)
@@ -152,11 +162,15 @@ impl IndexState {
         bytes: &mut Vec<u8>,
         records: &FxHashMap<u64, IndexedFileRecord>,
         cancel: Option<&CancellationScope>,
+        on_progress: &mut dyn FnMut(u64, u64),
     ) -> eyre::Result<()> {
-        bytes.extend_from_slice(&u64::try_from(records.len())?.to_le_bytes());
+        let total = u64::try_from(records.len())?;
+        bytes.extend_from_slice(&total.to_le_bytes());
         let mut records = records.iter().collect::<Vec<_>>();
         records.sort_unstable_by_key(|(frn, _)| **frn);
-        for (&frn, record) in records {
+        on_progress(0, total);
+        let mut last_report = Instant::now();
+        for (index, (&frn, record)) in records.into_iter().enumerate() {
             match cancel {
                 Some(cancel) => record.validate_with_cancel(cancel)?,
                 None => record.validate()?,
@@ -190,7 +204,15 @@ impl IndexState {
                 bytes.extend_from_slice(&u32::try_from(link.name.len())?.to_le_bytes());
                 bytes.extend_from_slice(link.name.as_bytes());
             }
+            if index.is_multiple_of(8_192) {
+                let now = Instant::now();
+                if now.duration_since(last_report) >= Duration::from_millis(60) {
+                    last_report = now;
+                    on_progress(u64::try_from(index + 1).unwrap_or(total), total);
+                }
+            }
         }
+        on_progress(total, total);
         Ok(())
     }
 
